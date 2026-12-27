@@ -1,6 +1,6 @@
 //! Ray node tests (`image_bvh64_intersect_ray`, `baremetal_shader` `lower/bvh.rs`) on Metal, in the
-//! form the title's probe tracers use them (`CS_IrradianceCache_GatherVBuffer_WithFar`
-//! and the screen probes' `TraceRays`): the descriptor is made in code with base 0 (`s_mov` of 0,
+//! form the title's probe tracers use them (`b58eb3ca6ee46427` and the screen probes' tracer): the
+//! descriptor is made in code with base 0 (`s_mov` of 0,
 //! `0x80000000`, -1, `0x890003ff`: box sorting, barycentrics, no bound), and the node pointer is a
 //! 64-bit sum `(structure address >> 8 << 5) + child pointer` in VGPRs, so its high dword is not 0
 //! for a structure above 32 GiB / 8. A tiny structure of our own in title memory (a box32 root over

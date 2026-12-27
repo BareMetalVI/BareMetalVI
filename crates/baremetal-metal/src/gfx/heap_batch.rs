@@ -129,6 +129,7 @@ impl HeapWriteBatch<'_> {
             if self.trace_mirrors {
                 self.record_kind(entry.kind);
             }
+            self.heap.mark(self.dense.as_ref().expect("dense checked"), index, index, None);
         }
         self.any_ro |= ro_changed;
         if needs_change {

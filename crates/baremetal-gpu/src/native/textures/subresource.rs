@@ -134,14 +134,44 @@ impl Parts {
     }
 
     pub(super) fn hash(&self, tiled: &[u8]) -> Arc<[Hash]> {
+        self.hash_with(tiled, |_| None)
+    }
+
+    pub(super) fn split_hash(&self, tiled: &[u8], batch: &split::Batch) -> Arc<[Hash]> {
+        batch.hashes(self.len(), |i| Self::hash_part(tiled, &self.spans[i]), || self.hash(tiled))
+    }
+
+    fn hash_part(tiled: &[u8], part: &[Range<usize>]) -> Hash {
+        let mut h = Hasher::new();
+        for s in part {
+            h.update(&tiled[s.clone()]);
+        }
+        h.finalize()
+    }
+
+    pub(super) fn staged_hash(
+        &self, tiled: &[u8], whole: Hash, zero: bool, reuse: &mut staging::Reuse,
+    ) -> Arc<[Hash]> {
+        self.hash_with(tiled, |part| {
+            let [span] = part else { return None };
+            if span.start == 0 && span.end == tiled.len() {
+                Some(reuse.hit(tiled, whole))
+            } else if zero {
+                Some(reuse.zeros(&tiled[span.clone()]))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn hash_with(&self, tiled: &[u8], mut cached: impl FnMut(&[Range<usize>]) -> Option<Hash>) -> Arc<[Hash]> {
         self.spans
             .iter()
             .map(|part| {
-                let mut h = Hasher::new();
-                for s in part {
-                    h.update(&tiled[s.clone()]);
+                if let Some(hash) = cached(part) {
+                    return hash;
                 }
-                h.finalize()
+                Self::hash_part(tiled, part)
             })
             .collect()
     }
@@ -164,6 +194,7 @@ impl Parts {
 
 /// Detiles only parts whose hash in `now` differs from `before` (mips `>= skip`).
 #[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn detile_parts(
     layout: &Layout,
     format: u32,
@@ -172,6 +203,7 @@ pub(super) fn detile_parts(
     before: &[Hash],
     now: &[Hash],
     skip: usize,
+    batch: Option<&split::Batch>,
 ) -> Option<(Vec<Level>, u32, Result<(), String>)> {
     if before.len() != parts.len() || now.len() != parts.len() {
         return None;
@@ -192,7 +224,9 @@ pub(super) fn detile_parts(
                 continue;
             }
             let mut texels = vec![0u8; slice_pitch * depth];
-            if let Err(e) = layout.detile(
+            if let Err(e) = split::detile(
+                batch,
+                layout,
                 tiled,
                 mip as u32,
                 slice as u32,
@@ -488,7 +522,7 @@ mod tests {
             new[at] = new[at].wrapping_add(1);
             let (before, now) = (parts.hash(&old), parts.hash(&new));
             let (narrow, _, ok) =
-                detile_parts(&layout, 28, &new, &parts, &before, &now, 0).unwrap();
+                detile_parts(&layout, 28, &new, &parts, &before, &now, 0, None).unwrap();
             ok.unwrap();
             let (all, ok) = detile(&layout, dimension, 28, &new, 0);
             ok.unwrap();
@@ -527,9 +561,9 @@ mod tests {
         let tiled = pattern(len);
         let hashes = parts.hash(&tiled);
         let (levels, mips, ok) =
-            detile_parts(&layout, 28, &tiled, &parts, &hashes, &hashes, 0).unwrap();
+            detile_parts(&layout, 28, &tiled, &parts, &hashes, &hashes, 0, None).unwrap();
         assert!(levels.is_empty() && mips == 0 && ok.is_ok());
-        assert!(detile_parts(&layout, 28, &tiled, &parts, &hashes[1..], &hashes, 0).is_none());
+        assert!(detile_parts(&layout, 28, &tiled, &parts, &hashes[1..], &hashes, 0, None).is_none());
     }
 
     /// Copy-back spans: every part with a changed byte whole, the rest untouched, and bytes after

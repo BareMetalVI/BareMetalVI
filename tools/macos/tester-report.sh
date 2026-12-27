@@ -1,9 +1,9 @@
 #!/bin/bash
 # Make a tester report: a scrubbed, gzipped copy of a run log and an issue body to paste.
 # Usage: tester-report.sh [--out DIR] [runs/<date>/baremetal.log]   (default: newest log under runs/)
-# Copies the log with your home folder, user name and host names replaced by placeholders (the
-# original is not changed), gzips the copy into DIR (default ~/baremetal-reports), and prints its
-# path, its sha256 and a body for the "Tester report" issue template. It never uploads anything:
+# Copies the log without its colours, and with your home folder, user name and host names replaced by
+# placeholders (the original is not changed), gzips the copy into DIR (default ~/baremetal-reports), and prints its
+# path, its sha256 and a body for the "Tester report" issue template, the run in short on top. It never uploads anything:
 # read the body, then attach the .gz file to the issue yourself.
 set -u
 export LC_ALL=C # match non-ASCII host names byte for byte
@@ -53,6 +53,8 @@ BEGIN {
 }
 {
   s = $0
+  # The name may be one this Mac had in another network, which is not in the list.
+  if (index(s, "network name lookup blocked")) sub(/name="?[^ "]+/, "name=<host>", s)
   for (i = 1; i <= n; i++) {
     v = val[i]; o = ""
     while ((p = index(s, v)) > 0) {
@@ -72,20 +74,21 @@ BEGIN {
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/tester-report.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
-scrub < "$log" > "$tmp/baremetal.log" || exit 1
+# Without colour codes (as in run-summary.sh): the "m" that ends one made a name behind it part of a longer word.
+esc=$(printf '\033')
+sed "s/${esc}\\[[0-9;]*m//g" "$log" > "$tmp/plain.log" || exit 1
+scrub < "$tmp/plain.log" > "$tmp/baremetal.log" || exit 1
 name="baremetal-$(date +%Y%m%d-%H%M%S)-$$.log.gz"
 gzip -n -c < "$tmp/baremetal.log" > "$out/$name" || exit 1
 sha=$(shasum -a 256 "$out/$name" | awk '{print $1}')
 
-# Facts from the log (colour codes stripped, as run-summary.sh does).
-esc=$(printf '\033')
-sed "s/${esc}\\[[0-9;]*m//g" "$tmp/baremetal.log" > "$tmp/plain.log"
-log_commit=$(awk '/^# commit /{print $3; exit}' "$tmp/plain.log")
+# Facts from the log.
+log_commit=$(awk '/^# commit /{print $3; exit}' "$tmp/baremetal.log")
 console=$(awk '/^console  /{sub(/^console +/, ""); selected = $0; exit}
   !requested && match($0, /console=series-[sx]/){requested = substr($0, RSTART + 8, RLENGTH - 8)}
-  END {print selected ? selected : requested}' "$tmp/plain.log")
-converter=$(awk 'i = index($0, "metal: shader converter "){print substr($0, i + 24); exit}' "$tmp/plain.log")
-grep -q 'the shader converter is not' "$tmp/plain.log" && converter="$converter (warned: not Apple's default copy)"
+  END {print selected ? selected : requested}' "$tmp/baremetal.log")
+converter=$(awk 'i = index($0, "metal: shader converter "){print substr($0, i + 24); exit}' "$tmp/baremetal.log")
+grep -q 'the shader converter is not' "$tmp/baremetal.log" && converter="$converter (warned: not Apple's default copy)"
 
 head=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown)
 git -C "$root" diff --quiet HEAD -- 2>/dev/null || head="$head, with local changes"
@@ -94,17 +97,22 @@ else commit="$log_commit (from the log; the checkout is now at $head)"; fi
 mac="$(sysctl -n machdep.cpu.brand_string), $(( $(sysctl -n hw.memsize) / 1073741824 )) GB, $(sw_vers -productName) $(sw_vers -productVersion)"
 options=$(awk '/options:/{o = 1; next} o && /^ *- /{sub(/^ *- /, ""); printf "%s%s", s, $0; s = " / "; next} o{exit}' \
   "$root/.github/ISSUE_TEMPLATE/tester-report.yml" 2>/dev/null)
+/bin/bash "$root/tools/macos/run-summary.sh" "$tmp/baremetal.log" | sed 1d > "$tmp/summary"
 vars=$(for v in $(compgen -e); do case "$v" in (BAREMETAL_*) printf '%s=%s\n' "$v" "${!v}" ;; esac; done)
 
 {
+  printf '```\n'
+  awk '/^-- in short/ {on = 1} on && /^$/ {exit} on' "$tmp/summary"
+  printf '```\n\n'
   printf '### Mac\n\n%s\n\n' "$mac"
   printf '### Commit\n\n%s\n\n' "$commit"
   printf '### How far did it get?\n\n<pick one: %s>\n\n' "$options"
-  printf '### What happened\n\n<In your own words: what you saw, what you pressed, when it stopped.>\n\n'
+  printf '### Frames per second\n\n<from the title bar: indoors, outdoors>\n\n### Minutes played in the world\n\n<minutes>\n\n'
+  printf '### What happened\n\n<What looked wrong, and where. What you pressed, when it stopped, how long pauses were.>\n\n'
   printf 'Console: %s\nShader converter: %s\n' "${console:-not in the log}" "${converter:-not in the log}"
   printf 'BAREMETAL_* variables in this shell: %s\n\n' "${vars:-none}"
   printf '<details><summary>run-summary.sh</summary>\n\n```\n'
-  /bin/bash "$root/tools/macos/run-summary.sh" "$tmp/baremetal.log" | sed 1d
+  awk '/^-- in short/ {on = 1} !on; /^$/ {on = 0}' "$tmp/summary"
   printf '```\n\n</details>\n\n'
   printf '### Log\n\n%s (sha256 %s), scrubbed by tools/macos/tester-report.sh\n' "$name" "$sha"
 } | scrub > "$tmp/body"

@@ -34,8 +34,10 @@ pub(super) struct Capture {
     pub(super) views: RefCell<Vec<ViewDesc>>,
     // For each draw, the (slot, pool base, resolved address) bindings received.
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
+    // For each draw, the address of its pipeline and the strides it gives.
+    pub(super) forms: RefCell<Vec<(usize, Vec<Option<u32>>)>>,
     compute_barriers: RefCell<Vec<Vec<BarrierBefore>>>,
-    render_barriers: RefCell<Vec<BarrierBefore>>,
+    render_barriers: RefCell<Vec<bool>>,
     host_buffers: RefCell<Vec<Box<[u8]>>>,
     // (heap index, pool base, resolved address, size) for each buffer descriptor write.
     pub(super) buffer_writes: RefCell<Vec<(usize, usize, usize, u32)>>,
@@ -92,10 +94,14 @@ impl GraphicsBackend for Capture {
                 Pass::Render(render) => {
                     self.render_barriers.borrow_mut().push(render.barrier_before);
                     for draw in render.draws {
+                        self.forms.borrow_mut().push((
+                            std::ptr::from_ref(draw.pipeline) as usize,
+                            draw.vertex_buffers.iter().map(|v| v.3).collect(),
+                        ));
                         self.draws.borrow_mut().push(
                             draw.vertex_buffers
                                 .iter()
-                                .map(|&(slot, base, address)| (slot, *base, address as usize))
+                                .map(|&(slot, base, address, _)| (slot, *base, address as usize))
                                 .collect(),
                         );
                     }
@@ -391,7 +397,7 @@ fn a_submitted_piece_leaves_its_value_writes_to_the_gpu() {
 #[test]
 fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_record_indirect() {
     use super::list::ComputePso;
-    use BarrierBefore::{Arguments, None as NoBarrier, Plain, Required, Title};
+    use BarrierBefore::{None as NoBarrier, Required, Title};
     let host = NativeHost::new(Capture::default());
     let mem = vec![0u8; 0x4000].into_boxed_slice();
     let alias = aliased_pool(&host, &mem);
@@ -434,22 +440,9 @@ fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_re
     );
     assert_eq!(
         *host.backend.render_barriers.borrow(),
-        vec![Title],
+        vec![true],
         "barrier before a dropped draw carries onto the next kept render pass"
     );
-
-    // One between two draws of a pass orders nothing there, but may make an indirect argument.
-    for (inside, told) in [(Plain, NoBarrier), (Title, Arguments)] {
-        let host = NativeHost::new(Capture::default());
-        let mut list = NativeList::default();
-        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
-        list.set_render_targets(&[Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 1, 1))], None);
-        list.draw_instanced(3, 1, 0, 0).unwrap();
-        list.barrier_of(inside);
-        list.draw_instanced(3, 1, 0, 0).unwrap();
-        host.execute(&(), &[&list], &[], &[]).unwrap();
-        assert_eq!(*host.backend.render_barriers.borrow(), vec![told]);
-    }
 }
 
 /// A clear that the next pass does has no pass to tell its barrier: what comes next tells it.
@@ -488,8 +481,8 @@ fn the_barrier_in_front_of_a_folded_clear_is_told_by_what_comes_next() {
     let both = Plain.and(TitleBuffers);
     assert!(both.makes_arguments());
     for mode in [PrepMode::Off, PrepMode::Verify] {
-        assert_eq!(told(mode, false), (vec![], vec![TitleBuffers, NoBarrier, Plain]));
+        assert_eq!(told(mode, false), (vec![], vec![true, false, true]));
     }
-    assert_eq!(told(PrepMode::On, false), (vec![], vec![both]));
-    assert_eq!(told(PrepMode::On, true), (vec![vec![both]], vec![NoBarrier]));
+    assert_eq!(told(PrepMode::On, false), (vec![], vec![true]));
+    assert_eq!(told(PrepMode::On, true), (vec![vec![both]], vec![false]));
 }

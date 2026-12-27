@@ -1,17 +1,17 @@
-//! `BAREMETAL_TRACE_IC[=<every>]`: what `CS_IrradianceCache_ShadeVerify` (`5a51983c7d66607b`) sees
-//! when it decides whether a scheduled probe is shaded (raises counter 18), checked one condition
-//! at a time. Diagnostic only; off, each compute dispatch pays one load of a `OnceLock`.
+//! `BAREMETAL_TRACE_IC[=<every>]`: what the irradiance cache's verify pass (`5a51983c7d66607b`)
+//! sees when it decides whether a scheduled probe is shaded (raises counter 18), checked one
+//! condition at a time. Diagnostic only; off, each compute dispatch pays one load of a `OnceLock`.
 //!
 //! In one frame of every `<every>` (16) frames that run the program, right after its dispatch and
-//! after `CS_IrradianceCache_GatherCopy` (`c519f7a7946e3702`), the host copies on the GPU, in queue
-//! order, the first 64 KiB of the views the program's conditions read into a texture of its own:
-//! the counter buffer (counters 13-20), the scheduled list, the shade list and the "shaded" marks
-//! it writes, its two constant buffers, the ray records GatherCopy copies from, and the exposure
-//! image. Two presents later (the GPU is done with that frame) it reads them back, reads the
-//! probes' records and ray records in title memory (they persist), and logs one line a frame:
+//! after the pass that copies its ray records (`c519f7a7946e3702`), the host copies on the GPU, in
+//! queue order, the first 64 KiB of the views the program's conditions read into a texture of its
+//! own: the counter buffer (counters 13-20), the scheduled list, the shade list and the "shaded"
+//! marks it writes, its two constant buffers, the ray records the copying pass reads, and the
+//! exposure image. Two presents later (the GPU is done with that frame) it reads them back, reads
+//! the probes' records and ray records in title memory (they persist), and logs one line a frame:
 //! `BAREMETAL_TRACE_IC verify ...` and `BAREMETAL_TRACE_IC gathercopy ...`.
 //!
-//! What ShadeVerify does (read from its machine code): one lane a scheduled probe (lane <
+//! What the verify pass does (read from its machine code): one lane a scheduled probe (lane <
 //! counter 19). The item `(x, y)` (entry 0 of the table in s5) names record A (entry 22 of the
 //! table in s4, element x) and record B (entry 2, element y); both must not be `0xffffffff`, with
 //! bit 29 clear, and the dword at +0x54 of the constant buffer (entry 18 of s5) must be >= 0. Then
@@ -89,13 +89,13 @@ struct Snap {
 
 struct State {
     snaps: Vec<Snap>,
-    /// Frames with a ShadeVerify dispatch seen, and the frame (present count) of the last one.
+    /// Frames with a verify dispatch seen, and the frame (present count) of the last one.
     frames_with: u64,
     last_frame: u64,
     /// Whether this frame is sampled.
     sampling: bool,
-    /// The counter buffer, shade list and marks ShadeVerify bound last (for GatherCopy's copies,
-    /// the state before ShadeVerify runs).
+    /// The counter buffer, shade list and marks the verify pass bound last (for the copying pass's
+    /// snapshot, the state before the verify pass runs).
     verify_views: Vec<(&'static str, EntryView)>,
 }
 
@@ -131,7 +131,7 @@ pub(super) fn after(t: &mut MetalTitle, l: &mut MetalList, pso: &ComputePso<Meta
     };
     let frame = PRESENTS.load(Ordering::Relaxed);
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    // GatherCopy runs before ShadeVerify in a frame: a frame is sampled from its first of either.
+    // The copying pass runs before the verify pass: a frame is sampled from its first of either.
     if st.last_frame != frame {
         st.last_frame = frame;
         st.sampling = st.frames_with.is_multiple_of(every) && LINES.load(Ordering::Relaxed) < MAX_LINES;
@@ -210,7 +210,7 @@ pub(super) fn present(t: &mut MetalTitle) {
     let (done, keep): (Vec<Snap>, Vec<Snap>) = std::mem::take(&mut st.snaps).into_iter().partition(|s| s.frame + 2 <= frame);
     st.snaps = keep;
     drop(st);
-    // The GatherCopy snapshot of a frame gives ShadeVerify's state before it ran.
+    // The copying pass's snapshot of a frame gives the verify pass's state before it ran.
     let mut before: Option<(u64, Got)> = None;
     for s in done {
         let rows = s.rows.len().max(1);

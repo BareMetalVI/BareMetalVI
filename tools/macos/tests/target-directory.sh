@@ -596,7 +596,9 @@ test_start_button_preference() {
 printf '%s' "${BAREMETAL_KEYS-unset}" > "$RECORD"
 FIXTURE
   run_script run-native.sh "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == 4:Enter,6:Enter,*,80:Enter ]] || fail "windowed default keys changed"
+  [[ "$rc" == 0 && $(cat "$RECORD") == unset ]] || fail "a run with a person at the keys pressed Enter by itself"
+  run_script run-native.sh --seconds 60 "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == 4:Enter,6:Enter,*,80:Enter ]] || fail "timed default keys changed"
   run_script run-native.sh --headless "$input"
   [[ "$rc" == 0 && $(cat "$RECORD") == 4:Enter,* ]] || fail "headless default keys changed"
   BAREMETAL_KEYS= run_script run-native.sh --headless "$input"
@@ -742,11 +744,17 @@ test_lift_settings_key() {
   [[ "$a" != "$b" ]] || fail "two frame deltas shared a lift folder"
   b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_MAX_FRAME_DELTA=.2 default_lift_dir "$input")
   [[ "$a" == "$b" ]] || fail "0.2 and .2 got different lift folders"
+  # The interface's own plane: only 1 patches.
+  a=$(source "$repo/tools/macos/native-binary.sh" && default_lift_dir "$input")
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_INTERFACE_PLANE=0 default_lift_dir "$input")
+  [[ "$a" == "$b" ]] || fail "an interface plane that is off changed the lift folder"
+  b=$(source "$repo/tools/macos/native-binary.sh" && BAREMETAL_INTERFACE_PLANE=1 default_lift_dir "$input")
+  [[ "$a" != "$b" ]] || fail "the interface plane reused the lift folder"
 }
 
 # --hardware-rays sets its settings but none that the person set. Without it nothing is set.
 test_hardware_rays() {
-  local log line setting
+  local log line setting small bytes
   lift_stub
   fixture "$default"
   printf '#!/bin/bash\n{ echo "$*"; env; } > "$RECORD"\n' > "$default/release/baremetal"
@@ -754,20 +762,20 @@ test_hardware_rays() {
   # It starts neither the title nor a lift, and makes the shaders for the option's settings.
   run_script run-native.sh --hardware-rays --prepare "$input"
   [[ "$rc" == 0 && $(head -n 1 "$RECORD") == 'translate --cache --pipelines' ]] || fail "--prepare did not make the shaders"
-  grep -Fxq BAREMETAL_SHADER_OPT=1201669120 "$RECORD" || fail "--prepare made them for other settings"
+  grep -Fxq BAREMETAL_SHADER_OPT=1201689600 "$RECORD" || fail "--prepare made them for other settings"
   [[ ! -e "$RECORD.lift" && ! -e "$repo/runs" ]] || fail "--prepare started a lift or a run"
 
   run_script run-native.sh "$input"
   [[ "$rc" == 0 ]] || fail "plain launch failed"
   mv "$RECORD" "$root/plain"
-
   BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B= run_script run-native.sh --hardware-rays "$input"
   [[ "$rc" == 0 ]] || fail "launch with --hardware-rays failed"
   ! grep -q Warning "$root/output" || fail "warned on a Mac with 32 GB"
   log=$(sed -n 's/^Log: //p' "$root/output" | head -n 1)
   line=$(sed -n 's/^# --hardware-rays: //p' "$repo/$log")
-  for setting in BAREMETAL_METAL_RT=1 BAREMETAL_METAL_RT_REFIT=0 BAREMETAL_METAL_TEXTURE_BUDGET_MB=8192 \
-    BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B=; do
+  for setting in BAREMETAL_METAL_RT=1 BAREMETAL_METAL_RT_REFIT=1 BAREMETAL_FIRST_DRIVE=1 BAREMETAL_CREATIONS_FIRST=1 BAREMETAL_FILMS_EACH_SUBMISSION=1 BAREMETAL_LOADED_BATCH=1 BAREMETAL_ENCODE_PASSES=1 BAREMETAL_RESIDENCY_DEAD_LIST=1 BAREMETAL_PLACED_INDEX=1 BAREMETAL_FILMS_FAST_LOOK=1 BAREMETAL_SOUND_THREADS=2 BAREMETAL_PRESENT_BESIDE=2 BAREMETAL_BVH_SKIP=2 BAREMETAL_KEEP_COVER=1 BAREMETAL_BLANK_SHARE=1 BAREMETAL_METAL_TEXTURE_BUDGET_MB=8192 \
+    BAREMETAL_METAL_RT_LET_GO=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1 BAREMETAL_TEXTURE_AT_USE_FAST=2 \
+    BAREMETAL_TABLE_PAGES=1 BAREMETAL_UPSCALE_TO_OUTPUT=1 BAREMETAL_WHOLE_WIRES=1 BAREMETAL_VERTEX_STRIDE=1 BAREMETAL_VIEWS_RECLAIM=1 BAREMETAL_METAL_RT_TOP_REFIT=0 BAREMETAL_SHADER_OPT_B=; do
     [[ " $line " == *" $setting "* ]] || fail "the log does not have $setting"
   done
   for setting in $line; do
@@ -777,17 +785,73 @@ test_hardware_rays() {
   grep -Fxq BAREMETAL_OUTPUT=1920x1080 "$(sed -n 's/^BAREMETAL_LIFT_DIR=//p' "$RECORD")/.settings" ||
     fail "the lift was not made for the option's size"
 
+  BAREMETAL_PRESENT_INTERPOLATION=scene run_script run-native.sh "$input"
+  grep -Fxq BAREMETAL_UPSCALE_TO_OUTPUT=1 "$RECORD" || fail "frame generation without the upscaler it reads"
+
   LAUNCH_TEST_CHIP='Apple M10 Max' LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --hardware-rays "$input"
   [[ "$rc" == 0 ]] || fail "refused an M10 with 24 GB"
   contains 'with 24 GB of memory the Mac may swap'
   grep -Fxq BAREMETAL_METAL_TEXTURE_BUDGET_MB=4096 "$RECORD" || fail "24 GB got the texture limit of 48 GB"
 
+  # From 24 GB to one byte below 32 it gives back what nothing uses, with whole pools. Neither other sizes nor a plain start.
+  small='BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2 BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3'
+  for bytes in 25769803776 34359738367; do
+    LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh --hardware-rays "$input"
+    [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed"
+    for setting in $small BAREMETAL_SLOT_RUNS=1; do
+      grep -Fxq -- "$setting" "$RECORD" || fail "$bytes bytes did not get $setting"
+    done
+    ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS|SLOT_PIECES|STREAM_SQUEEZE_FLOOR_MB)=' "$RECORD" || fail "$bytes bytes got the small pools"
+  done
+  LAUNCH_TEST_RAM_BYTES=25769803776 BAREMETAL_TARGETS_LET_GO=0 run_script run-native.sh --hardware-rays "$input"
+  grep -Fxq BAREMETAL_TARGETS_LET_GO=0 "$RECORD" || fail "a value set by hand was lost with 24 GB"
+  for bytes in 34359738368 51539607552; do
+    LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh --hardware-rays "$input"
+    [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed"
+    for setting in $small BAREMETAL_SLOT_PIECES BAREMETAL_STREAM_SQUEEZE_FLOOR_MB BAREMETAL_FRESH_PAGES; do
+      ! grep -q "^${setting%%=*}=" "$RECORD" || fail "$bytes bytes got ${setting%%=*}"
+    done
+  done
+
   rm "$RECORD"
   LAUNCH_TEST_CHIP='Apple M2 Ultra' run_script run-native.sh --hardware-rays "$input"
   [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "started on an M2"
-  contains 'needs an M3 or newer with at least 24 GB of memory. This Mac: Apple M2 Ultra, 32 GB.'
-  LAUNCH_TEST_RAM_BYTES=19327352832 run_script run-native.sh --hardware-rays "$input"
-  [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "started with 18 GB"
+  contains 'needs an M3 or newer with at least 16 GB of memory. This Mac: Apple M2 Ultra, 32 GB.'
+  LAUNCH_TEST_RAM_BYTES=8589934592 run_script run-native.sh --hardware-rays "$input"
+  [[ "$rc" == 2 && ! -e "$RECORD" ]] || fail "started with 8 GB"
+}
+
+# Below 24 GB every start gets the settings that save memory, and they win over the option's. From 24 GB on: none.
+test_low_memory_settings() {
+  local log line setting arguments
+  lift_stub
+  fixture "$default"
+  printf '#!/bin/bash\nenv > "$RECORD"\n' > "$default/release/baremetal"
+  for arguments in '' --hardware-rays; do
+    rm -rf "$repo/runs"
+    LAUNCH_TEST_CHIP='Apple M3' LAUNCH_TEST_RAM_BYTES=17179869184 BAREMETAL_MALLOC_FLUSH_S=7 run_script run-native.sh $arguments "$input"
+    [[ "$rc" == 0 ]] || fail "start with 16 GB failed: $arguments"
+    log=("$repo"/runs/*/baremetal.log)
+    grep -Fxq '# set by hand: BAREMETAL_MALLOC_FLUSH_S=7' "${log[0]}" || fail "the log does not have what was set by hand"
+    line=$(sed -n 's/^# below 24 GB: //p' "${log[0]}")
+    for setting in BAREMETAL_STREAM_POOL_MB=2000 BAREMETAL_STREAM_POOL_GO_ON=1 BAREMETAL_POOL_CHUNKS=3 BAREMETAL_METAL_RESIDENCY_SETS=pool \
+      BAREMETAL_METAL_TEXTURE_BUDGET_MB=$([[ -z "$arguments" ]] && echo 3584 || echo 2400) BAREMETAL_MALLOC_FLUSH_S=7 BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_TRACE_MEMORY=30; do
+      [[ " $line " == *" $setting "* ]] || fail "the log does not have $setting"
+    done
+    for setting in $line BAREMETAL_INTERFACE_PLANE=1; do
+      grep -Fxq -- "$setting" "$RECORD" || fail "the title did not get $setting: $arguments"
+    done
+    for setting in BAREMETAL_METAL_RT=1 BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_PIECES=1 BAREMETAL_SLOT_COPIES=1 BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256 BAREMETAL_STREAM_SQUEEZE_STEP_MB=64 BAREMETAL_FRESH_PAGES=1; do
+      [[ $(grep -c "^$setting\$" "$RECORD") == $([[ -z "$arguments" ]] && echo 0 || echo 1) ]] || fail "wrong $setting: $arguments"
+    done
+    # The interface's plane reaches the title only: a lift made for it would be a second one.
+    ! grep -q INTERFACE_PLANE "$(sed -n 's/^BAREMETAL_LIFT_DIR=//p' "$RECORD")/.settings" || fail "the plane asked for a lift of its own"
+  done
+  LAUNCH_TEST_CHIP='Apple M3' LAUNCH_TEST_RAM_BYTES=17179869184 BAREMETAL_SLOT_PIECES=0 run_script run-native.sh --hardware-rays "$input"
+  grep -Fxq BAREMETAL_SLOT_PIECES=0 "$RECORD" || fail "SLOT_PIECES set by hand was lost"
+  LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "start with 24 GB failed"
+  ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS|LOST_WRAPS|TARGETS_LET_GO|INTERFACE_PLANE|TRACE_MEMORY)=' "$RECORD" || fail "24 GB and Series X got the settings of a small Mac"
 }
 
 # Optional names allow the central regression to be checked against old scripts.
@@ -798,7 +862,7 @@ if [[ $# == 0 ]]; then
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
     launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences low_memory_console window_mode_preference hud_preference start_button_preference \
     lift_when_missing lift_failure lifted_option lift_settings lift_shared_between_checkouts lift_migration \
-    lift_migration_interrupted lift_settings_key hardware_rays
+    lift_migration_interrupted lift_settings_key hardware_rays low_memory_settings
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

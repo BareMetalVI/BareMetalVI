@@ -14,6 +14,9 @@ use super::*;
 use crate::descriptor::{is_direct_guest_record, is_direct_guest_uav_record};
 use baremetal_backend::guest_descriptor::valid_slot;
 
+#[path = "texels_stay.rs"]
+mod texels_stay;
+
 /// So many windows make a turn: several times what a frame uses.
 const TURN: usize = 16384;
 /// The textures let go of at once.
@@ -59,8 +62,9 @@ pub(in crate::native) struct TypedOnce<D> {
     /// When slots of [`NativeHost::typed_plain`] were last told.
     told: Cell<Option<Instant>>,
     /// `BAREMETAL_KEEP_TYPED_VIEWS`, and the entries of this submission that it keeps, or would.
-    keep_views: bool,
+    pub(super) keep_views: bool,
     views: RefCell<Vec<(u64, usize)>>,
+    pub(in crate::native) stay: texels_stay::TexelsStay,
 }
 
 impl<D> TypedOnce<D> {
@@ -83,6 +87,9 @@ impl<D> TypedOnce<D> {
             told: Cell::new(None),
             keep_views: baremetal_core::switches::KEEP_TYPED_VIEWS.on(),
             views: RefCell::default(),
+            stay: texels_stay::TexelsStay::new(PrepMode::read(
+                &baremetal_core::switches::TEXELS_STAY,
+            )),
         }
     }
 
@@ -94,7 +101,7 @@ impl<D> TypedOnce<D> {
     /// [`NativeHost::keep_typed_views`]. Whether it stays typed.
     pub(in crate::native) fn keeps_view(&self, start: u64, index: usize) -> bool {
         self.views.borrow_mut().push((start, index));
-        self.keeps_views()
+        self.keeps_views() || self.stay.on()
     }
 
     pub(in crate::native) fn verifies(&self) -> bool {
@@ -198,19 +205,11 @@ impl<B: DescriptorBackend> Scan<'_, B> {
     ) -> bool {
         // An unfinished job would write over it, as in [`Self::read`].
         let written = (pure || !self.handed.unfinished(index))
-            && self.buffer(index, tail, |scan, [gpu, _, size], stride| {
+            && self.buffer(index, tail, |scan, plain, stride| {
                 if wanted {
-                    return scan.windows.as_mut()?.entry(record, (gpu, size, stride));
+                    return scan.windows.as_mut()?.entry(record, (plain[0], plain[2], stride));
                 }
-                // SAFETY: as in [`Self::write`].
-                let shown = unsafe { scan.entries.add(index).read() };
-                // A command of an earlier submission may still read it as typed.
-                let same = shown[1] != 0 && [shown[0], shown[2] & 0xffff_ffff] == [gpu, size];
-                if same {
-                    pure.then_some(shown)
-                } else {
-                    Some([gpu, 0, size])
-                }
+                scan.rows.unread(index, plain, pure)
             });
         if wanted {
             *if written {
@@ -331,6 +330,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Once all commands of a submission are prepared: counts the typed views that were written again under them, and makes
     /// the texel buffers of those that had none at hand.
     pub(in crate::native) fn keep_typed_views(&self) {
+        self.check_texels();
         let once = &self.typed_once;
         let mut views = once.views.take();
         if views.is_empty() {
@@ -725,7 +725,8 @@ mod tests {
     use super::super::super::direct_vsharp::tests::{
         DirectRecording, Texel, Texels, cbv_vsharp, struct_vsharp, write_guest_slot,
     };
-    use super::super::tests::{World, pool, random, typed_view};
+    use super::super::slot_threads::Threads;
+    use super::super::tests::{TEXTURES, World, pool, random, texture_view, typed_view};
     use super::*;
     use crate::descriptor::{DIRECT_GUEST_UAV_INDEX, View};
     use crate::native::memory::{PoolInfo, PoolObserver};
@@ -1007,6 +1008,7 @@ mod tests {
                 for (keeps, light) in [(true, true), (true, false), (false, true)] {
                     let mut world = World::new((On, light));
                     world.host.typed_once.keep_views = keeps;
+                    world.host.typed_once.stay.mode = Off; // it keeps them too
                     world.record(5, &view);
                     // The same bytes in an entry that no command reads as typed.
                     world.record(6, &view);
@@ -1040,6 +1042,7 @@ mod tests {
         for keeps in [true, false] {
             let mut world = World::new((On, true));
             world.host.typed_once.keep_views = keeps;
+            world.host.typed_once.stay.mode = Off; // it keeps them too
             world.record(25, &written_view(0x7000_0000, 64));
             world.record(12, &typed_view(0x7000_4000, 64));
             let mut draw = NativeList::default();
@@ -1066,6 +1069,32 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_view_stays_one_when_a_texture_that_was_in_its_slot_is_made_again() {
+        for switches in [(Off, false), (On, false), (On, true)] {
+            let mut world = World::new(switches).names();
+            world.host.typed_once.stay.mode = On;
+            let register = |world: &World| {
+                world.host.register_texture(TEXTURES[0], &Rc::new(TEXTURES[0]));
+                world.host.remirror_shown(TEXTURES[0]);
+            };
+            register(&world);
+            world.record(0, &texture_view(TEXTURES[0], false));
+            world.submit(&[(0, 1, None)]);
+            world.host.release_resource(TEXTURES[0]);
+            world.record(0, &typed_view(0x7000_0000, 64));
+            world.submit(&[(0, 1, Some(1))]);
+            // Entries in the light form get their stamp back from their view. This one has only the stamp.
+            world.host.settle(&world.heap, 0..1);
+            assert_ne!(texture_at(&world, 0), 0, "{switches:?}");
+            register(&world);
+            assert_ne!(texture_at(&world, 0), 0, "{switches:?}: the GPU may still run the command that reads it as typed");
+            world.record(0, &typed_view(0x7000_4000, 64));
+            world.submit(&[(0, 1, None)]);
+            assert_eq!(texture_at(&world, 0), 0, "{switches:?}: a new view");
+        }
+    }
+
+    #[test]
     fn a_typed_view_stays_one_until_the_title_writes_another() {
         let mut world = World::new((On, true));
         world.host.typed_once.keep_views = true;
@@ -1080,6 +1109,142 @@ mod tests {
         world.record(5, &typed_view(0x7000_4000, 64));
         world.submit(&[(0, 1, None)]);
         assert_eq!(texture_at(&world, 5), 0, "a new view");
+    }
+
+    /// The submission before is still at work with what its entries showed, while the slots are read again for the next one:
+    /// views, tables, pages and the cache of views change at random. An entry whose slot and page stay the same must not be
+    /// without its texels at any step, whether the next submission reads it as typed or not.
+    #[test]
+    fn an_entry_read_again_keeps_its_texels_while_the_next_submission_is_prepared() {
+        for mode in [Off, Verify] {
+            let (mut kept, mut lost) = (0, 0);
+            for seed in 1..=60 {
+                let mut random = random(seed);
+                let mut world = World::new((On, seed % 2 == 0));
+                world.host.typed_once.stay.mode = mode;
+                if seed % 3 == 0 {
+                    world.host.mirror_cache_limit = 2;
+                }
+                let map = |world: &World, random: &mut dyn FnMut(u64) -> u64| {
+                    let (page, id) = (random(4) as usize, 1 + random(8) as usize / 7);
+                    let at = 0x7000_0000 + page * 0x1_0000;
+                    let memory = &world.host.memory;
+                    memory.mapped(at, 0x1_0000, &pool(id), page * 0x1_0000);
+                };
+                // The slots with a view that no table has reached yet.
+                let mut new = [false; 24];
+                for step in 0..60 {
+                    let shown = |world: &World| {
+                        let entry =
+                            |index| world.host.backend.argument_words(&world.heap.heap, index);
+                        std::array::from_fn::<_, 24, _>(|i| (world.records[i], entry(i).unwrap()))
+                    };
+                    let mut before = shown(&world);
+                    for _ in 0..random(4) {
+                        let at = 0x7000_0000 + random(3) * 0x1_0000;
+                        let view = match random(4) {
+                            0 => written_view(at as u32, 64),
+                            _ => typed_view(at, 64),
+                        };
+                        let index = random(24) as usize;
+                        world.record(index, &view);
+                        new[index] = true;
+                    }
+                    if random(3) != 0 {
+                        map(&world, &mut random);
+                    }
+                    let tables: Vec<_> = (0..1 + random(4))
+                        .map(|_| {
+                            let typed = random(3) != 0;
+                            (random(24) as usize, 8, typed.then(|| random(256)))
+                        })
+                        .collect();
+                    let unread = new;
+                    let mut look = |world: &World, what: &str| {
+                        let now = shown(world);
+                        for (index, (was, now)) in before.iter().zip(&now).enumerate() {
+                            if unread[index] || was.1[0] != now.1[0] || was.1[1] == 0 {
+                                continue;
+                            }
+                            *if now.1[1] != 0 { &mut kept } else { &mut lost } += 1;
+                            assert!(
+                                mode == Off || now.1[1] != 0,
+                                "seed {seed}, step {step}, {what}: slot {index} is {now:x?}"
+                            );
+                        }
+                        before = now;
+                    };
+                    let list = world.list(&tables);
+                    let _tables = world.host.clean_tables.begin(true);
+                    world.host.take_slots(&[&list]);
+                    look(&world, "slots read");
+                    for (root, binding) in world.host.table_commands(&[&list]) {
+                        world.host.remirror_tables(root, binding);
+                        look(&world, "tables read");
+                        world.host.materialize_typed_buffers(root, binding, None);
+                        look(&world, "command prepared");
+                        if random(3) == 0 {
+                            map(&world, &mut random);
+                        }
+                    }
+                    world.host.keep_typed_views();
+                    look(&world, "submission prepared");
+                    assert_eq!(world.host.typed_once.stay.misfits.get(), 0);
+                    for &(at, ..) in &tables {
+                        new[at..(at + 16).min(24)].fill(false);
+                    }
+                }
+            }
+            assert!(kept > 5_000, "{mode:?}: {kept}");
+            assert_eq!(lost != 0, mode == Off, "{mode:?}: {lost} of {kept}");
+        }
+    }
+
+    #[test]
+    fn texels_go_with_the_view_and_the_page_that_they_were_made_for() {
+        let mut world = world(Off, 8, 256);
+        world.host.typed_once.stay.mode = Verify;
+        let entry = |world: &World| {
+            let backend = &world.host.backend;
+            backend.argument_words(&world.heap.heap, 5).unwrap()
+        };
+        world.record(5, &typed_view(0x7000_0000, 64));
+        submit(&world, &[(5, 1, Some(1))]);
+        let old = entry(&world);
+        assert_eq!((old[0], old[1]), (0x3000_0000, 1));
+        // The same view, first for a command that reads bytes and then as typed, over another page: the texels of that one.
+        for (mask, id) in [(None, 2), (Some(1), 1), (Some(1), 2)] {
+            world
+                .host
+                .memory
+                .mapped(0x7000_0000, 0x1_0000, &pool(id), 0);
+            submit(&world, &[(5, 1, mask)]);
+            let now = entry(&world);
+            assert_eq!(now[0], pool(id).base as u64);
+            assert_eq!(living(&world, now[1]).unwrap().start, now[0]);
+        }
+        // Another view of the same bytes, and one of others. Neither has texels until a command makes them.
+        for view in [written_view(0x7000_0000, 64), typed_view(0x7000_4000, 32)] {
+            world.record(5, &view);
+            let list = world.list(&[(5, 1, Some(1))]);
+            {
+                let _tables = world.host.clean_tables.begin(true);
+                world.host.take_slots(&[&list]);
+            }
+            assert_eq!(texture_at(&world, 5), 0);
+            submit(&world, &[(5, 1, Some(1))]);
+            assert_ne!(texture_at(&world, 5), 0);
+        }
+        assert_eq!(world.host.typed_once.stay.misfits.get(), 0);
+        // An entry that something else wrote over is told.
+        world.host.memory.mapped(0x7003_0000, 0x1_0000, &pool(2), 0);
+        let list = world.list(&[(5, 1, Some(1))]);
+        let _tables = world.host.clean_tables.begin(true);
+        world.host.take_slots(&[&list]);
+        let backend = &world.host.backend;
+        backend.write_descriptor(&world.heap.heap, 5, &(old, None));
+        world.host.keep_typed_views();
+        assert_eq!(world.host.typed_once.stay.misfits.get(), 1);
     }
 
     #[test]
@@ -1221,6 +1386,8 @@ mod tests {
             // With and without the short way for other views.
             worlds[1].host.slots = SlotRuns::new(On, seed % 3 == 0);
             worlds[2].host.slots = SlotRuns::new(Verify, seed % 3 == 0);
+            worlds[1].host.slots.threads = Threads::new([0, 1, 2, 4, 8][seed as usize % 5], false, 1);
+            worlds[2].host.slots.threads = Threads::new([0, 4][seed as usize % 2], true, 1);
             for world in &worlds {
                 world.host.typed_once.windows.borrow_mut().turn =
                     if seed % 2 == 0 { 6 } else { 60 };
@@ -1411,6 +1578,7 @@ mod tests {
                     "seed {seed}, step {step}: {}",
                     worlds[2].host.slots.last.borrow()
                 );
+                assert_eq!(worlds[2].host.slots.threads.differs.get(), 0, "seed {seed}, step {step}");
             }
             gone += worlds[1]
                 .host

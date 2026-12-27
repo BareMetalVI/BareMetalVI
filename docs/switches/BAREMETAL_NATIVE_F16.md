@@ -8,7 +8,8 @@ Off.
 
 ## Values
 
-`1` turns it on. It is part of the shader cache key.
+`1` turns it on. It is part of the shader cache key. Bit 65536 of [`BAREMETAL_SHADER_OPT`](BAREMETAL_SHADER_OPT.md) is the
+same for compute programs only, and `BAREMETAL_SHADER_OPT_B` can compare that inside one run.
 
 ## What it changes
 

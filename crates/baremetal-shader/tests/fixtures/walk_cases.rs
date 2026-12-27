@@ -94,6 +94,22 @@ pub const CASES: &[Case] = &[
     },
 ];
 
+// Lanes that end early in groups of several waves (bit 16 of `BAREMETAL_SHADER_OPT`).
+pub const ENDED_EARLY: &[Case] = &[
+    Case {
+        name: "an early out of several waves",
+        body: EARLY_OUT,
+        sizes: &[112, 128, 256],
+        looped: false,
+    },
+    Case {
+        name: "the last lane of each wave",
+        body: LAST_LANE,
+        sizes: &[112, 128, 256],
+        looped: false,
+    },
+];
+
 // What a wave with no lane in the `if` would do wrong there: change a scalar it reads later, loop
 // without end, read memory at a place it made up. And what a lane in it would: take the register of
 // one that went round it, wait for it at the title's own barrier.
@@ -262,6 +278,28 @@ pub const EARLY_OUT: &[u32] = &[
     0xBE8F_106A, // s_bcnt1_i32_b64 s15, vcc
     0x4A04_040F, // v_add_nc_u32 v2, s15, v2
 ];
+
+// The same, and a second way out for the whole wave; then its first lane alone goes on, past a third.
+pub const LAST_LANE: &[u32] = &[
+    0x7E04_0285, // v_mov_b32 v2, 5
+    0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
+    0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+    0xBF88_0011, // s_cbranch_execz out
+    0x7D82_0089, // v_cmp_lt_u32 vcc, 9, v0
+    0xBE8F_106A, // s_bcnt1_i32_b64 s15, vcc
+    0xBF84_000E, // s_cbranch_scc0 out
+    0xD765_0003,
+    0x0001_00C1, // v_mbcnt_lo_u32_b32 v3, -1, 0
+    0xBE89_147E, // s_ff1_i32_b64 s9, exec
+    0xD766_0003,
+    0x0002_06C1,  // v_mbcnt_hi_u32_b32 v3, -1, v3
+    ONE_OF_A_WAVE, // v_cmpx_eq_i32 s9, v3
+    0xBF88_0007,  // s_cbranch_execz out
+    0x7E14_0500,  // v_readfirstlane_b32 s10, v0
+    0x4A04_040A,  // v_add_nc_u32 v2, s10, v2
+    0x4A04_040F,  // v_add_nc_u32 v2, s15, v2
+];
+pub const ONE_OF_A_WAVE: u32 = 0x7D24_0609; // v_cmpx_eq_i32 s9, v3
 
 // In an `if`, a loop each lane leaves after its own number of passes, then a read across lanes.
 pub const LEAVING: &[u32] = &[

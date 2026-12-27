@@ -3,8 +3,8 @@
 # Usage: tools/macos/run-native.sh [--hardware-rays] [--prepare] [--headless] [--seconds N] [--console automatic|series-s|series-x] [--lifted DIR] [--relift] [game folder or .exe]
 #        tools/macos/run-native.sh --settings
 #   --hardware-rays       ray tracing on the graphics chip, with the settings tested together with it, at 1280x720
-#                         scaled up to 1080p. For an M3 or newer with 24 GB or more; tested only on an M5 Pro with
-#                         48 GB. A BAREMETAL_* variable you set yourself wins over the option's value.
+#                         scaled up to 1080p. For an M3 or newer with 16 GB or more (below 24 GB: a first test).
+#                         A BAREMETAL_* variable you set yourself wins over the option's value.
 #   --prepare             do not start the title: make the shaders ahead that earlier runs met, for the settings of
 #                         this command line, so that later runs stop less. Can take an hour; Ctrl-C stops it, and
 #                         the next call goes on from there.
@@ -14,7 +14,9 @@
 #   --lifted DIR          use the lift in DIR (default: one per game build and baked settings, shared by checkouts)
 #   --relift              run tools/macos/lift-all.sh before the run even when a lift exists (incremental)
 # Without a lift, the run first lifts the title with tools/macos/lift-all.sh: about 40 minutes, once per game build
-# and BAREMETAL_OUTPUT/RENDER_SCALE/UPSCALER/NO_HANG_WATCHDOG/MAX_FRAME_DELTA values, which the lift bakes in.
+# and BAREMETAL_OUTPUT/RENDER_SCALE/UPSCALER/NO_HANG_WATCHDOG/MAX_FRAME_DELTA/INTERFACE_PLANE values, which the lift bakes in.
+# Below 24 GB of memory every start gets settings that save memory, and two traces for your report.
+# From 24 to below 32 GB --hardware-rays gets some of them, and the traces.
 # Extra BAREMETAL_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
 set -uo pipefail
@@ -53,7 +55,7 @@ while [[ $# -gt 0 ]]; do
       [[ "$lifted" == /* ]] || lifted="$initial_directory/$lifted"
       shift 2 ;;
     --relift) relift=1; shift ;;
-    -h|--help) sed -n 2,20p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,22p "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -61,9 +63,26 @@ done
 decimal_seconds=$((10#$seconds))
 # Bash silently wraps overflowing integers, which could disable or shorten the timer.
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
-[[ $# -le 1 ]] || { sed -n 2,20p "$0"; exit 2; }
+[[ $# -le 1 ]] || { sed -n 2,22p "$0"; exit 2; }
 script_dir=$(cd "$(dirname "$0")" && pwd) || exit 2
 source "$script_dir/native-binary.sh"
+# What the person (or the launcher) set, for the log. A restart from the settings panel inherits the first start's exports.
+if [[ -z "${RUN_NATIVE_BY_HAND+x}" ]]; then
+  RUN_NATIVE_BY_HAND=$(compgen -e | grep '^BAREMETAL_' | while read -r name; do printf ' %s=%s' "$name" "${!name}"; done | tr '\n' ' ')
+  export RUN_NATIVE_BY_HAND
+fi
+# preset <what for> NAME=value ...: sets each value that the person has not set. The log's header shows what holds.
+presets=()
+preset() {
+  local setting name line="$1:"
+  shift
+  for setting in "$@"; do
+    name="${setting%%=*}"
+    [[ -n "${!name+x}" ]] || export "$setting"
+    line+=" $name=${!name}"
+  done
+  presets+=("$line")
+}
 settings_dir=$(launcher_settings_dir)
 
 target="${1:-}"
@@ -89,6 +108,8 @@ cd "$script_dir/../.." || exit 2
 
 ram_bytes=$(sysctl -n hw.memsize 2>/dev/null) || ram_bytes=0
 [[ "$ram_bytes" =~ ^[0-9]+$ ]] || ram_bytes=0
+# The program pretends the same (docs/switches.md).
+[[ ! "${BAREMETAL_PRETEND_MEMORY_GB:-}" =~ ^[1-9][0-9]{0,2}$ ]] || ram_bytes=$((BAREMETAL_PRETEND_MEMORY_GB * 1073741824))
 ram_gb=$((ram_bytes / 1073741824))
 if [[ -z "$console" && -f "$settings_dir/Console" ]]; then
   saved_console=$(cat "$settings_dir/Console")
@@ -105,17 +126,42 @@ if [[ "$console" == series-x && "${BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY:-0}" != 1
     forced_console="console=series-s (forced: physical memory unavailable)"
   fi
 fi
+if (( ram_bytes < 24 * 1073741824 )); then
+  # With STREAM_SQUEEZE_FLOOR_MB, which the option sets below, a lower limit keeps the picture sharp.
+  small_texture_budget=3584
+  [[ -z "$hardware_rays" ]] || small_texture_budget=2400
+  settings=(
+    # The title's own memory: a smaller streaming pool, and its pools in pieces of 8 MiB, of which only the used ones count.
+    # The streaming pool grows by up to 256 MB more by itself when the title gets stuck in it, as in its fade to the map.
+    # GO_ON: after a jump the title would end itself when nothing in the pool can make room; it waits instead.
+    BAREMETAL_STREAM_POOL_MB=2000 BAREMETAL_STREAM_POOL_GO_ON=1
+    BAREMETAL_POOL_CHUNKS=3 BAREMETAL_TABLE_PAGES=1 BAREMETAL_OWN_RANGE=1
+    # By itself the program names title memory to the GPU as one set only from 48 GB on.
+    BAREMETAL_METAL_RESIDENCY_SETS=pool
+    # Textures: only the levels that are shown, under a limit. Below 3,500 MiB a plain start would throw away what is on the screen.
+    BAREMETAL_COVERED_LEVELS=1 BAREMETAL_SHOWN_LEVELS=1 BAREMETAL_UNSEEN_WAITS=1 BAREMETAL_METAL_TEXTURE_BUDGET_MB=$small_texture_budget
+    # These belong to the levels: a table entry keeps what the GPU still reads through it.
+    BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1
+    # What nothing uses any more goes back.
+    BAREMETAL_VIEWS_RECLAIM=1 BAREMETAL_MALLOC_FLUSH_S=2 BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60
+    # For the tester's report: memory by kind (a stutter of 0.1 to 0.2 s each time) and the time of every picture.
+    BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3
+  )
+  preset "below 24 GB" "${settings[@]}"
+fi
 if [[ -n "$hardware_rays" ]]; then
   chip=$(sysctl -n machdep.cpu.brand_string 2>/dev/null) || chip="unknown chip"
   # M1 and M2 trace Metal's structures in software, and the runtime does not check for it.
-  if ! [[ "$chip" =~ ^Apple\ M([0-9]+) && "${BASH_REMATCH[1]}" -ge 3 ]] || (( ram_bytes < 24 * 1073741824 )); then
-    echo "--hardware-rays needs an M3 or newer with at least 24 GB of memory. This Mac: $chip, ${ram_gb} GB. Run without the option." >&2
+  if ! [[ "$chip" =~ ^Apple\ M([0-9]+) && "${BASH_REMATCH[1]}" -ge 3 ]] || (( ram_bytes < 16 * 1073741824 )); then
+    echo "--hardware-rays needs an M3 or newer with at least 16 GB of memory. This Mac: $chip, ${ram_gb} GB. Run without the option." >&2
     exit 2
   fi
   texture_budget=8192
   # The program took 19 to 20.5 GB on Series X, on the only Mac tried (48 GB). Below 32 GB: half the limit, which is
   # still what the tested scenes held.
-  if (( ram_bytes < 32 * 1073741824 )); then
+  if (( ram_bytes < 24 * 1073741824 )); then
+    echo "Warning: with ${ram_gb} GB of memory this is a first test. The title needs more than such a Mac has free: expect swapping and stutters, and close other programs." >&2
+  elif (( ram_bytes < 32 * 1073741824 )); then
     texture_budget=4096
     echo "Warning: with ${ram_gb} GB of memory the Mac may swap, and the picture may stutter. 32 GB or more is better for --hardware-rays." >&2
   fi
@@ -123,38 +169,92 @@ if [[ -n "$hardware_rays" ]]; then
   settings=(
     # The size, and the title's own upscaler. The lift bakes these in, so they are set before it is looked up.
     BAREMETAL_OUTPUT=1920x1080 BAREMETAL_RENDER_SCALE=0.6667 BAREMETAL_UPSCALER=6
-    # Rays. Metal's structures need the residency sets, which are on by themselves only from 48 GB.
+    # Series X: that upscaler goes straight to 1080p as on Series S, not to 720p and then stretched. Not in the lift.
+    BAREMETAL_UPSCALE_TO_OUTPUT=1
+    # Rays. Metal's structures need title memory's residency set too, which is on by itself only from 48 GB.
     BAREMETAL_METAL_RT=1 BAREMETAL_RAY_QUERIES=1 BAREMETAL_METAL_RESIDENCY_SETS=1
-    BAREMETAL_BVH_BUILDER=1 BAREMETAL_BVH_BRANCH=1 BAREMETAL_BVH_SKIP=1 BAREMETAL_HIT_SKIP=1
+    BAREMETAL_BVH_BUILDER=1 BAREMETAL_BVH_BRANCH=1 BAREMETAL_BVH_SKIP=2 BAREMETAL_HIT_SKIP=1
     BAREMETAL_METAL_RT_TOP_REFIT=12
-    # The default, kept here on purpose: updating the objects' structures in place can make the GPU hang
-    # (0.1 to 0.3 s, once a real GPU hang error). The cause is not found yet.
-    BAREMETAL_METAL_RT_REFIT=0
+    # The structures of moving objects are updated in place. That made the GPU hang once; its two causes have their cures
+    # here (ONE_ADDRESS and METAL_RT_ZERO_TINY). REFIT_BUNCH: full builds in every fourth picture only.
+    BAREMETAL_METAL_RT_REFIT=1 BAREMETAL_METAL_RT_REFIT_BUNCH=1 BAREMETAL_METAL_RT_ZERO_TINY=1
+    # Old structures go, and are built again when a ray needs them: else they grow until the GPU's memory is full (#1152).
+    # The same with views that nothing names any more: without it their table held 511 MiB after 15 minutes.
+    BAREMETAL_METAL_RT_LET_GO=1 BAREMETAL_VIEWS_RECLAIM=1
+    # Title memory the GPU sees at one address only: at two it read old data (dark shade, missing far trees).
+    BAREMETAL_ONE_ADDRESS=1 BAREMETAL_OWN_RANGE=1
     # Textures. The first three belong together: they keep only the levels that are shown, under a limit.
     BAREMETAL_COVERED_LEVELS=1 BAREMETAL_SHOWN_LEVELS=1 BAREMETAL_METAL_TEXTURE_BUDGET_MB=$texture_budget
-    BAREMETAL_TEXTURE_AT_USE=1
+    BAREMETAL_UNSEEN_WAITS=1
+    BAREMETAL_TEXTURE_AT_USE=1 BAREMETAL_TEXTURE_AT_USE_FAST=2
+    # A table entry keeps what the GPU still reads through it: else things are black or missing for one picture.
+    BAREMETAL_TEXELS_STAY=1 BAREMETAL_LOADED_ENTRIES=1 BAREMETAL_GROWN_RESIDENT=1 BAREMETAL_LOADED_RESIDENT=1 BAREMETAL_LOADED_BATCH=1
+    # A texture made while the views are taken comes before its view: else it was never made (the small letters of the menus).
+    BAREMETAL_CREATIONS_FIRST=1
+    # A film's picture is read again before each submission: else it stood still or was plain green.
+    BAREMETAL_FILMS_EACH_SUBMISSION=1
+    # Thin cables as whole lines: at 720 lines they fall apart into dashes.
+    BAREMETAL_WHOLE_WIRES=1
     # Shaders. SHADER_OPT_B needs COMPUTE_BARRIER_AFTER=1.
-    BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_SHADER_OPT=1201669120 BAREMETAL_SHADER_OPT_B=8192
+    BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_SHADER_OPT=1201689600 BAREMETAL_SHADER_OPT_B=729096
     BAREMETAL_GRAPHICS_BUDGET_MS=10 BAREMETAL_COMPUTE_AHEAD=5
+    # The first start makes the programs before the title, from the player's own copy, once: else the picture stands still for
+    # seconds whenever something new comes into view. Esc skips it, and the next start goes on. 0 turns it off.
+    BAREMETAL_FIRST_DRIVE=1
     # The GPU's order of work.
     BAREMETAL_COMPUTE_BARRIER_AFTER=1 BAREMETAL_FAST_ORDER=1 BAREMETAL_VALUE_EVENTS=1 BAREMETAL_TITLE_ASYNC=0
     BAREMETAL_LIGHT_LAYERS=1
     # The CPU's work for a frame.
     BAREMETAL_ENCODE_THREAD=1 BAREMETAL_ENCODE_DRAWS=1 BAREMETAL_FRAME_PACE_TARGET=24 BAREMETAL_TITLE_QOS=fixed
-    BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_VIEWS=1 BAREMETAL_TYPED_ONCE=1 BAREMETAL_SMALL_CUTS=1 BAREMETAL_TWIN_BITS=1
-    BAREMETAL_SYNC_NAMED_THREADS=4
+    BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_VIEWS=1 BAREMETAL_SLOT_COPIES=1 BAREMETAL_SPAN_INDEX=1 BAREMETAL_TYPED_ONCE=1 BAREMETAL_SMALL_CUTS=1 BAREMETAL_TWIN_BITS=1
+    BAREMETAL_SYNC_NAMED_THREADS=4 BAREMETAL_TABLE_PAGES=1
+    # Whole passes on the encode thread; lists in place of walks for memory that is gone and for placed textures.
+    BAREMETAL_ENCODE_PASSES=1 BAREMETAL_RESIDENCY_DEAD_LIST=1 BAREMETAL_PLACED_INDEX=1
+    # A film's texture is looked at with one read of its last page, not hashed.
+    BAREMETAL_FILMS_FAST_LOOK=1
+    # The sound clock keeps its beat, and the title's mixer goes ahead of its other jobs: else the sound is choppy.
+    BAREMETAL_SOUND_THREADS=2
+    # Made pictures on a queue of their own. Without frame generation it does nothing.
+    BAREMETAL_PRESENT_BESIDE=2
+    # The screen: a picture waits for the next refresh, so none is torn. The controls answer about 16 ms later.
+    BAREMETAL_DISPLAY_SYNC=1
   )
-  hardware_rays="--hardware-rays:"
-  for setting in "${settings[@]}"; do
-    name="${setting%%=*}"
-    [[ -n "${!name+x}" ]] || export "$setting"
-    hardware_rays+=" $name=${!name}"
-  done
+  # The sun's shadow for one pixel of each pair, by the title's own means. Below 24 GB not driven yet.
+  (( ram_bytes < 24 * 1073741824 )) || settings+=(BAREMETAL_SUN_SHADOW_CHECKER=1)
+  if (( ram_bytes >= 24 * 1073741824 )); then
+    # The map's fade over the whole screen, not half; slots stay read over a submission; a clear is done by the pass that
+    # draws next; blank textures share one. Below 24 GB not yet: no drive had them together with the pools in pieces.
+    settings+=(BAREMETAL_VERTEX_STRIDE=1 BAREMETAL_KEEP_COVER=1 BAREMETAL_RENDER_FOLD_CLEARS=1 BAREMETAL_BLANK_SHARE=1)
+  else
+    # Below 24 GB: SLOT_RUNS and what hangs on it act over the pools in pieces too. SLOT_PIECES=0 turns all of it off again.
+    settings+=(BAREMETAL_SLOT_PIECES=1)
+    settings+=(BAREMETAL_BLANK_SHARE=1) # as from 24 GB on
+    # Texture levels keep 256 MB while the title takes them away in a full pool: else roads lose their detail for minutes.
+    # They go there bit by bit, the least important first: else a wall in front of a player who stands still blurs again and again.
+    settings+=(BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256 BAREMETAL_STREAM_SQUEEZE_STEP_MB=64)
+    # More that goes back when nothing uses it, and guest stacks in pages of their own.
+    settings+=(BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1 BAREMETAL_FRESH_PAGES=1)
+    # After a slow picture the updates in place stop for 5 s at first, not for 60.
+    settings+=(BAREMETAL_METAL_RT_REFIT_PAUSE=grow)
+    settings+=(BAREMETAL_MIRROR_INDEX_TRIM=1) # that index stays as small as its cache
+  fi
+  # From 24 to below 32 GB: what nothing uses any more goes back, as on smaller Macs, and the same two traces for the
+  # tester's report. The pools stay whole and full size: a smaller one costs time.
+  # shortcut: LOST_WRAPS leaves the entries that SLOT_RUNS wrote; more goes back once it knows them.
+  if (( ram_bytes >= 24 * 1073741824 && ram_bytes < 32 * 1073741824 )); then
+    settings+=(BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2
+      BAREMETAL_TRACE_MEMORY=30 BAREMETAL_TRACE_FRAME_TIME=3)
+  fi
+  preset "--hardware-rays" "${settings[@]}"
 fi
+# Frame generation reads the depth and motion of that form of the title's upscaler, with Series X too. ROAD_EDGE: no seam at
+# the edges of made pictures at speed.
+[[ "${BAREMETAL_PRESENT_INTERPOLATION:-}" != scene ]] || preset "frame generation" BAREMETAL_UPSCALE_TO_OUTPUT=1 BAREMETAL_PRESENT_ROAD_EDGE=1
 bin=$(native_binary) || exit 2
 [[ -x "$bin" ]] || { echo "baremetal is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
 if [[ -n "$prepare" ]]; then
   echo "Making the shaders ahead that earlier runs met. This can take an hour. Ctrl-C stops it; the next call goes on."
+  export BAREMETAL_GAME_DIR="${BAREMETAL_GAME_DIR:-$(dirname "$exe")}" # BAREMETAL_FIRST_DRIVE reads the shaders there
   exec nice -n 15 "$bin" translate --cache --pipelines
 fi
 lift="${lifted:-${BAREMETAL_LIFT_DIR:-}}"
@@ -201,6 +301,15 @@ elif [[ $(cat "$lift/.settings") != "$(lift_settings)" ]]; then
   lift_warning="the lift in $lift was made with $(paste -sd' ' "$lift/.settings"), but this run asks for $(lift_settings | paste -sd' ' -). It runs slower or looks wrong: run with --relift to lift it again for these settings, or use the same settings."
 fi
 [[ -z "$lift_warning" ]] || echo "Warning: $lift_warning" >&2
+# Series S draws the map, the money and the texts on a plane of their own, in colours already multiplied. Only the program
+# is told: with the switch in this shell the lift would be made again, for a patch that Series X needs.
+# shortcut: from 32 GB on, automatic may be either console, and it is left as it was; the program would have to say which.
+interface_plane=()
+if [[ -z "${BAREMETAL_INTERFACE_PLANE+x}" ]] &&
+    { [[ "$console" == series-s ]] || { [[ "$console" == automatic ]] && (( ram_bytes < 32 * 1073741824 )); }; }; then
+  interface_plane=(env BAREMETAL_INTERFACE_PLANE=1)
+  presets+=("Series S: BAREMETAL_INTERFACE_PLANE=1")
+fi
 app_bin=$(stage_native_bundle "$bin") || { echo "Failed to stage Game Mode bundle for $bin" >&2; exit 1; }
 
 mkdir -p runs || exit 1
@@ -213,7 +322,8 @@ fi
 {
   echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
   [[ -z "$forced_console" ]] || echo "# $forced_console"
-  [[ -z "$hardware_rays" ]] || echo "# $hardware_rays"
+  [[ -z "$RUN_NATIVE_BY_HAND" ]] || echo "# set by hand:$RUN_NATIVE_BY_HAND"
+  for line in ${presets[@]+"${presets[@]}"}; do echo "# $line"; done
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
   echo "# arm64, lifted title in $lift"
   [[ -z "$lift_warning" ]] || echo "# warning: $lift_warning"
@@ -222,8 +332,9 @@ fi
 # Native loads can outlast the console watchdog; an explicit 0 keeps it enabled.
 export BAREMETAL_NO_HANG_WATCHDOG="${BAREMETAL_NO_HANG_WATCHDOG:-1}"
 export BAREMETAL_GUESS_GRAPHICS="${BAREMETAL_GUESS_GRAPHICS:-1}"
-# Press Enter (the pad's A) every 2 s from 4 s to 80 s unless BAREMETAL_KEYS is set.
-if [[ -z "${BAREMETAL_KEYS+x}" ]]; then
+# A run with nobody at the keys (--seconds or --headless) presses Enter (the pad's A) every 2 s from 4 s to 80 s
+# unless BAREMETAL_KEYS is set. With a person there, such presses could skip the first film.
+if [[ -z "${BAREMETAL_KEYS+x}" ]] && (( decimal_seconds > 0 || ${#headless[@]} )); then
   export BAREMETAL_KEYS="$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)"
 fi
 export BAREMETAL_SETTINGS_SCRIPT="$PWD/tools/macos/launcher-settings.sh"
@@ -240,7 +351,7 @@ fi
 echo "Running $exe (console=$console)"
 echo "Log: $log"
 
-"$app_bin" run --execute --console "$console" ${headless[@]+"${headless[@]}"} --unimplemented zero "$exe" >> "$log" 2>&1 &
+${interface_plane[@]+"${interface_plane[@]}"} "$app_bin" run --execute --console "$console" ${headless[@]+"${headless[@]}"} --unimplemented zero "$exe" >> "$log" 2>&1 &
 pid=$!
 timer=""
 if (( decimal_seconds > 0 )); then

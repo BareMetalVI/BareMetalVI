@@ -72,9 +72,27 @@ impl CleanTables {
     #[cfg(target_os = "macos")]
     pub fn cover(&self, dependencies: Dependencies) { self.covered.set(self.active.get().then_some(dependencies)); }
 
+    /// The cover and what was found clean under `was` hold under `now` too.
+    #[cfg(target_os = "macos")]
+    pub fn renew(&self, was: Dependencies, now: Dependencies) {
+        self.covered.set(Some(now));
+        for clean in self.entries.borrow_mut().values_mut().filter(|clean| clean.dependencies == Some(was)) {
+            clean.dependencies = Some(now);
+        }
+    }
+
     #[inline]
     pub fn covered(&self, dependencies: impl FnOnce() -> Dependencies) -> bool {
         self.covered.get().is_some_and(|c| c == dependencies())
+    }
+
+    // Slot runs exclude told heaps. Merged ranges must contain the entire table in one interval.
+    #[cfg(any(test, target_os = "macos"))]
+    pub fn intact(&self, (addr, id, first, end): Table, deps: Dependencies) -> bool {
+        first >= end || (self.active.get() && self.entries.borrow().get(&(addr, id))
+            .filter(|clean| clean.dependencies == Some(deps))
+            .and_then(|clean| clean.ranges.range(..=first).next_back())
+            .is_some_and(|(_, &last)| last >= end))
     }
 
     #[cfg(test)]
@@ -295,6 +313,11 @@ mod tests {
             assert!(clean.covered(|| deps) && !clean.covered(|| Dependencies { spans: 4, ..deps }));
             clean.invalidate(100, 40, 41);
             assert!(!clean.covered(|| deps));
+            let next = Dependencies { memory: 2, ..deps };
+            clean.renew(deps, next);
+            assert!(clean.covered(|| next) && clean.contains(table, next) && !clean.contains(table, deps));
+            clean.renew(deps, Dependencies { memory: 3, ..deps });
+            assert!(clean.contains(table, next), "not what was found under others");
             clean.cover(deps);
             clean.mark_partial(table, deps, 2..3);
             assert!(!clean.covered(|| deps));
@@ -343,6 +366,26 @@ mod tests {
         assert!(!clean.contains(table, deps));
         let _scope = clean.begin(true);
         assert!(!clean.contains(table, deps));
+    }
+
+    #[test]
+    fn intact_agrees_with_gaps_after_a_write_and_dependency_changes() {
+        let clean = CleanTables::default();
+        let _scope = clean.begin(true);
+        let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
+        let heap = std::ptr::dangling::<()>();
+        clean.mark((7, heap, 2, 10), deps);
+        clean.invalidate(7, 5, 7);
+        for first in 0..12 {
+            for end in first..=12 {
+                let table = (7, heap, first, end);
+                for now in [deps, Dependencies { memory: 2, ..deps }, Dependencies { resources: 3, ..deps },
+                    Dependencies { spans: 4, ..deps }] {
+                    assert_eq!(clean.intact(table, now), clean.contains(table, now));
+                }
+            }
+        }
+        assert!(!clean.intact((7, std::ptr::null(), 2, 5), deps));
     }
 
     #[test]

@@ -161,6 +161,23 @@ impl TestProgram {
         self.views.get((handle[0] as usize).checked_sub(2)?).copied()
     }
 
+    /// The dword an access through `handle` starts at. `None` where the check of a checked view
+    /// stops it. That of an atomic on a structured view counts bytes in 32 bits (#745).
+    fn place(&self, handle: &[u64], at: u64, element: u64, atomic: bool) -> Option<usize> {
+        let Some((start, bytes)) = self.view(handle) else {
+            return Some(at as usize / 4);
+        };
+        let at = match handle[1] & 0xFF {
+            12 => at_element(at, handle[2], element),
+            _ => at as usize / 4,
+        };
+        let inside = match handle[1] & 0xFF {
+            12 if atomic => (at as u32) << 2 < bytes,
+            _ => at < bytes as usize / 4,
+        };
+        (!self.checked || inside).then_some(start + at)
+    }
+
     fn ty(&self, v: V) -> &TypeDef {
         let ty = match v {
             V::Inst(i) => self.insts[i as usize].ty,
@@ -456,7 +473,9 @@ impl TestProgram {
                                 "dx.op.createHandleFromHeap" => vec![2 + a[1]],
                                 "dx.op.annotateHandle" => [vec![a[1]], g(args[2])].concat(),
                                 "dx.op.getDimensions" => {
-                                    let bytes = self.view(&g(args[1])).expect("a view of the heap").1;
+                                    // Only the counter of bit 256 asks for the size of a root view.
+                                    let bytes = self.view(&g(args[1])).map_or(u32::MAX, |(_, n)| n);
+                                    assert!(bytes < u32::MAX || crate::emit::count_outside());
                                     vec![u64::from(bytes) / g(args[1])[2].max(1), 0, 0, 0]
                                 }
                                 "dx.op.rawBufferStore.i32" => {
@@ -467,16 +486,8 @@ impl TestProgram {
                                     vec![0]
                                 }
                                 "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32" => {
-                                    let handle = g(args[1]);
-                                    let mut at = a[2] as usize / 4;
-                                    if let Some((start, bytes)) = self.view(&handle) {
-                                        if handle[1] == 12 {
-                                            at = at_element(a[2], handle[2], a[3]);
-                                        }
-                                        // (Past every input: zeros.)
-                                        let inside = !self.checked || at < bytes as usize / 4;
-                                        at = if inside { start + at } else { usize::MAX / 2 };
-                                    }
+                                    // (Past every input: zeros.)
+                                    let at = self.place(&g(args[1]), a[2], a[3], false).unwrap_or(usize::MAX / 2);
                                     out.reads.push(at);
                                     (0..4)
                                         .map(|k| memory.get(&(at + k)).copied().unwrap_or(0) as u64)
@@ -484,18 +495,27 @@ impl TestProgram {
                                         .collect()
                                 }
                                 "dx.op.atomicBinOp.i32" => {
-                                    let at = a[3] as usize / 4;
-                                    let old = memory.get(&at).copied().unwrap_or(0);
-                                    let value = a[6] as u32;
-                                    let new = match a[2] {
-                                        0 => old.wrapping_add(value),
-                                        6 => old.min(value),
-                                        7 => old.max(value),
-                                        _ => panic!("unimplemented buffer atomic {}", a[2]),
-                                    };
-                                    memory.insert(at, new);
-                                    out.atomics.push((at, old));
-                                    vec![old as u64]
+                                    if let Some(at) = self.place(&g(args[1]), a[3], a[4], true) {
+                                        let old = memory.get(&at).copied().unwrap_or(0);
+                                        let value = a[6] as u32;
+                                        let new = match a[2] {
+                                            0 => old.wrapping_add(value),
+                                            1 => old & value,
+                                            2 => old | value,
+                                            3 => old ^ value,
+                                            4 => (old as i32).min(value as i32) as u32,
+                                            5 => (old as i32).max(value as i32) as u32,
+                                            6 => old.min(value),
+                                            7 => old.max(value),
+                                            8 => value,
+                                            _ => panic!("unimplemented buffer atomic {}", a[2]),
+                                        };
+                                        memory.insert(at, new);
+                                        out.atomics.push((at, old));
+                                        vec![old as u64]
+                                    } else {
+                                        vec![0]
+                                    }
                                 }
                                 "dx.op.atomicCompareExchange.i32" => {
                                     let at = a[2] as usize / 4;

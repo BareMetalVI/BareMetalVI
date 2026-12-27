@@ -18,6 +18,7 @@ fn tracked(memory: &[u8], key: usize) -> Tracked<Recording> {
     Tracked {
         #[cfg(target_os = "macos")]
         write_watch: Default::default(),
+        film_token: None,
         texture: Rc::new(key),
         info: TextureInfo {
             dimension: Dimension::Tex2d,
@@ -478,4 +479,91 @@ fn offlock_probe_per_frame_shares_one_budget_per_frame_and_caps_exhausted_rounds
     assert_eq!(next_frame.rounds[1].len(), count);
     assert_eq!(next_frame.rounds[0][0].key, t.hot_keys[t.hot_cursor]);
     assert_eq!(next_frame.rounds[1][0].key, t.blank_keys[t.blank_cursor]);
+}
+
+/// `BAREMETAL_BLANK_FILMS_FIRST=1`: a movie's planes made blank among thousands of blank textures are
+/// seen written in the very next round, however short its time; the others keep their turns.
+#[test]
+fn blank_movie_planes_are_probed_ahead_of_the_other_blank_textures() {
+    let memory = [0x42u8; 256];
+    let count = 5000;
+    let mut t = fixture(&memory, count);
+    t.hot_keys.clear();
+    t.blank_keys = (0..count).collect();
+    let plane = count - 1;
+    for key in 0..count {
+        let tr = t.textures.get_mut(&key).unwrap();
+        (tr.blank, tr.hot_until) = (true, 0);
+        if key == plane {
+            tr.info.layout = Layout::new(&Desc { element_bytes: 1, ..tr.info.layout.desc }).unwrap();
+        }
+    }
+    let round = |t: &mut Title<Recording>, frame| {
+        let (_, mut jobs) = t.probe_jobs_for_frame(frame);
+        jobs.budget = std::time::Duration::ZERO;
+        let keys: Vec<usize> = jobs.rounds[1].iter().take(MIN_SYNC_HOT).map(|j| j.key).collect();
+        t.apply_probes(read_probes(jobs));
+        keys
+    };
+    let off = switch::force_off(switch::BLANK_FILMS_FIRST);
+    assert_eq!(round(&mut t, 11), (0..MIN_SYNC_HOT).collect::<Vec<_>>());
+    assert!(t.textures[&plane].blank, "its turn is 150 frames away");
+    drop(off);
+
+    let _on = switch::force(switch::BLANK_FILMS_FIRST);
+    let next = t.blank_keys[t.blank_cursor];
+    let keys = round(&mut t, 12);
+    assert_eq!(keys[..2], [plane, next], "the plane, then the others where they were");
+    assert!(!t.textures[&plane].blank);
+    let next = t.blank_keys[t.blank_cursor];
+    assert_eq!(next, keys[MIN_SYNC_HOT - 1] + 1);
+    assert_eq!(round(&mut t, 13)[0], next);
+}
+
+/// `BAREMETAL_FILMS_EACH_SUBMISSION=1`: a write to a movie's plane, one uploaded blank or one made over old
+/// bytes, is synced by the next submission, though thousands of hot and blank textures are before it and the
+/// frame's round of probes is over.
+#[test]
+fn a_written_movie_plane_is_synced_by_the_next_submission() {
+    let other = [0x42u8; 256];
+    let count = 5000;
+    let mut t = fixture(&other, count);
+    t.hot_keys.clear();
+    t.blank_keys.clear();
+    let mut planes = [vec![0u8; 960 * 540], vec![0x55u8; 960 * 540]];
+    let keys = [count - 2, count - 1];
+    for key in 0..count {
+        let tr = t.textures.get_mut(&key).unwrap();
+        if let Some(i) = keys.iter().position(|&k| k == key) {
+            *tr = tracked(&planes[i], key);
+            tr.info.layout = Layout::new(&Desc { width: 960, height: 540, element_bytes: 1, ..tr.info.layout.desc }).unwrap();
+            (tr.info.width, tr.info.height, tr.info.format, tr.uploads) = (960, 540, 61, 1);
+            let layout = tr.info.layout.clone();
+            tr.probe = Some(probe_hash(None, planes[i].as_ptr() as usize, planes[i].len(), Some(&layout), false, false, &mut Vec::new()));
+        }
+        (tr.blank, tr.hot_until) = if key % 2 == 0 { (true, 0) } else { (false, u64::MAX) };
+        if key % 2 == 0 { t.blank_keys.push(key) } else { t.hot_keys.push(key) }
+    }
+    let synced = |t: &mut Title<Recording>| {
+        let mut synced: Vec<usize> = t.dirty_jobs().iter().map(|j| j.key).collect();
+        synced.sort_unstable();
+        synced
+    };
+    for plane in &mut planes {
+        plane.fill(0x80);
+    }
+    let off = switch::force_off(switch::FILMS_EACH_SUBMISSION);
+    t.probe_jobs_for_frame(11);
+    assert!(synced(&mut t).is_empty() && t.film_keys.is_empty());
+    drop(off);
+
+    let _on = switch::force(switch::FILMS_EACH_SUBMISSION);
+    t.probe_jobs_for_frame(12);
+    assert_eq!(t.film_keys.len(), 2, "only the planes");
+    assert_eq!(synced(&mut t), keys);
+    for key in keys {
+        let tr = t.textures.get_mut(&key).unwrap();
+        tr.probe = Some(probe_hash(None, tr.info.memory as usize, tr.info.size, Some(&tr.info.layout), false, false, &mut Vec::new()));
+    }
+    assert!(synced(&mut t).is_empty(), "uploaded: nothing more to do");
 }

@@ -11,10 +11,16 @@ super::switches! {
         "Path of the config file to read instead of ./baremetal.toml; it must exist";
     DATA_DIR: String = "config, else user cache", Host, Stable, Value,
         "Folder for what titles save and must keep (persistent storage); must be outside the repository";
+    FRESH_PAGES: Bool = "off", Host, Experimental, OnlyOne,
+        "Guest stacks and the title's audio heap in pages of their own: only what is written costs memory (#8, until 2027-01-26)";
     GAME_DIR: String = "unset", Host, Stable, Value,
         "Folder of the user's dump of the title";
     LOG: String = "default level", Host, Stable, Value,
         "Tracing filter (EnvFilter syntax, e.g. baremetal_loader=trace,info); falls back to RUST_LOG";
+    MALLOC_FLUSH_S: Int = "unset", Host, Experimental, Value,
+        "Every so many seconds macOS takes back the memory of freed blocks, which malloc keeps (#8, until 2027-01-26)";
+    PRETEND_MEMORY_GB: Int = "unset", Host, Diagnostic, Value,
+        "Decides as if the Mac had this much memory: console, residency, budgets; counts what goes over its limits (#8)";
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
@@ -61,10 +67,14 @@ super::switches! {
         "Set by run-native.sh: file holding the saved remember-window-frame setting";
     SETTINGS_WINDOW_MODE: Enum = "windowed", App, Stable, Value,
         "Set by run-native.sh: fullscreen opens the game window in full screen; anything else is windowed";
+    START_POOL_GUARD: Bool = "on", App, KillSwitch, UnlessZero,
+        "The loading overlay drawn before the title's pools are set up asks nothing of them; 0: such a start ends in a trap";
     STATS_HUD: Bool = "off", App, Stable, Number,
         "Shows the statistics overlay (FPS, CPU, RAM) at the top left of the macOS game window";
     TRAP_TLS: Bool = "off", App, Diagnostic, Set,
         "Lifted runtime: on a trap (rt_trap), also logs the thread's TLS array, its first two slots and first epoch";
+    UPSCALE_TO_OUTPUT: Bool = "off", App, Experimental, OnlyOne,
+        "1: with Series X the title's own upscaler goes straight to OUTPUT, as on Series S; scene needs it (expires 2027-01-26)";
 
     // Loader
     CROWD_DENSITY: Float = "1", Loader, Stable, Value,
@@ -73,6 +83,8 @@ super::switches! {
         "How far the title draws its world, 0.2 to 1.5 of its own distance (0.7 or 70%); out of range warns, ignored";
     FAULT_STACK: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs a fault stack line of unwound return addresses after each first-chance exception's fault line";
+    INTERFACE_PLANE: Bool = "off", Loader, Experimental, OnlyOne,
+        "Lift input and run: the interface in a plane of its own, laid out for 2160 lines at any OUTPUT (expires 2027-01-25)";
     MAX_FRAME_DELTA: Float = "unset", Loader, Experimental, Value,
         "Lift input: title's frame step clamp 0.1, 0.125, 0.1333, 0.2 or 0.25 s (1/15 unset) (#153; expires 2026-12-20)";
     OUTPUT: Enum = "unset", Loader, Stable, Value,
@@ -81,6 +93,10 @@ super::switches! {
         "Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain";
     RENDER_SCALE: Float = "unset", Loader, Stable, Value,
         "Render scale 0.5 to 1.0 for the title's own upscaler (2/3 without it); out of range warns, ignored";
+    STREAM_POOL_MB: Int = "unset", Loader, Experimental, Value,
+        "MB for the title's streaming pool, below its own 3977 (Series S) or 6236 (X); 2000-3000: may grow (expires 2027-01-26)";
+    SUN_SHADOW_CHECKER: Bool = "off", Loader, Experimental, OnlyOne,
+        "1: the sun's shadow for one pixel of each pair, the other from it where flat, by the title's byte (expires 2027-01-26)";
     TITLE_ASYNC: Bool = "on", Loader, Experimental, UnlessZero,
         "0: the title's async compute goes to its graphics queue once it runs, by the byte it asks (expires 2027-01-25)";
     TRACE_IMPORTS: Bool = "off", Loader, Diagnostic, SetNotZero,
@@ -100,7 +116,7 @@ super::switches! {
     DUMP_DSP: String = "unset", Hle, Diagnostic, Value,
         "Directory: dumps each convolution DSP stream's impulse response and leading audio blocks as f32 files";
     GUESS_DSP: Bool = "off", Hle, Experimental, Set,
-        "Turns on the unverified synthetic convolution reverb tail; off leaves the title's reverb silent";
+        "A synthetic reverb tail for convolution streams whose own impulse response cannot be read; off: silence";
     HANDLES_RWLOCK: Bool = "on", Hle, KillSwitch, UnlessZero,
         "Handle lookups take a shared lock so the title's threads read in parallel; 0 uses the exclusive lock (#824)";
     INPUT_LATCH: Bool = "off", Hle, Experimental, Value,
@@ -121,8 +137,18 @@ super::switches! {
         "<dir>:<prefix>: keeps 64 KiB DirectStorage read blocks of files under <prefix> in <dir> across runs";
     REPORT_HDR: Bool = "off", Hle, Experimental, OnlyOne,
         "Reports HDR to the title and presents 10-bit output as PQ/BT.2020";
+    SOUND_THREADS: Enum = "0", Hle, Experimental, Value,
+        "Real-time sound clock, title's sound threads at priority 46 (1) or 44, below submit and encode (2) (expires 2027-01-10)";
     STICK_DEADZONE: Float = "unset", Hle, Experimental, Value,
         "Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn";
+    STREAM_POOL_GO_ON: Bool = "off", Hle, Experimental, OnlyOne,
+        "A title about to stop itself, as nothing makes room in a full STREAM_POOL_MB pool, waits on and gets more", requires STREAM_POOL_MB;
+    STREAM_POOL_STARVED: Bool = "on", Hle, KillSwitch, UnlessZero,
+        "A title stuck without a world in a full STREAM_POOL_MB pool gets up to 256 MB beyond its limit; 0: never", requires STREAM_POOL_MB;
+    STREAM_SQUEEZE_FLOOR_MB: Int = "unset", Hle, Experimental, Value,
+        "MB of texture levels the title keeps when a full pool makes it drop them; 0: only counted (expires 2027-01-26)", requires STREAM_POOL_MB;
+    STREAM_SQUEEZE_STEP_MB: Int = "unset", Hle, Experimental, Value,
+        "MB of texture levels a full pool takes in a second, down to that floor; else all at once (expires 2027-01-27)", requires STREAM_SQUEEZE_FLOOR_MB;
     TRACE_DSP: Bool = "off", Hle, Diagnostic, Set,
         "Logs the first 8 floats of each convolution DSP stream's own impulse response at activation";
     TRACE_DSTORAGE_FILES: Bool = "off", Hle, Diagnostic, Set,
@@ -133,6 +159,8 @@ super::switches! {
         "Logs handle creation, semaphores and title thread exit, and turns on handle wait/release tracking";
     TRACE_OWNERS: Bool = "off", Hle, Diagnostic, Set,
         "Keeps the owners of physical-page views and logs when two owners come to share pages";
+    TRACE_POOL_PAGES: Int = "unset", Hle, Diagnostic, Value,
+        "Seconds between counts of what each title pool holds in memory, never wrote, and what its pieces are used for; else 60";
     TRACE_RESUME: Bool = "off", Hle, Diagnostic, Set,
         "Prints rip, return address and rsp each time an exception resumes at an unwound context";
     WASAPI_WAV: String = "unset", Hle, Diagnostic, Value,
@@ -211,6 +239,10 @@ super::switches! {
         "Enhanced texture barriers from UNDEFINED or with DISCARD mark the texture GPU-owned, so no stale upload";
     BIAS_AS_GRADIENTS: Enum = "auto", Gpu, Deprecated, Value,
         "0 or 1 forces biased compute samples as gradient samples; unset or other: on under Wine (Windows host only)";
+    BLANK_FILMS_FIRST: Bool = "off", Gpu, Experimental, Number,
+        "Blank-texture probes begin with the newest blank movie planes: no movie starts plain green (exp. 2027-01-27)";
+    BLANK_SHARE: Enum = "off", Gpu, Experimental, Value,
+        "1: textures whose title memory is still all zero share one; verify: reads those that would (expires 2027-01-26)";
     BUFFER_FAST: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
     BVH_BRANCH: Enum = "0", Gpu, Experimental, Value,
@@ -219,17 +251,19 @@ super::switches! {
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
         "Runs the title's ray-tracing structure builder, its atomics fenced (#920); off, ray tests use the empty scene fallback";
     BVH_SKIP: Enum = "0", Gpu, Experimental, Value,
-        "1 leaves out the title's ray structure builds of every frame (rays are queries); verify counts readers (exp. 2027-01-25)", requires RAY_QUERIES;
+        "1 leaves out the title's ray structure builds of every frame, 2 all of them; verify counts readers (exp. 2027-01-25)", requires RAY_QUERIES;
     CLOCK_SLOW: Float = "1.0", Gpu, Diagnostic, Value,
-        "Guest clock rate, for example 0.25 for quarter speed; a non-number or a value <= 0 keeps 1.0";
+        "Guest clock rate, 0.25 is quarter speed; a value <= 0 keeps 1.0. A line Clock:<rate> in KEYS_FILE changes it live";
     CLOCK_SLOW_AFTER: Float = "0", Gpu, Diagnostic, Value,
         "Seconds of real guest time before CLOCK_SLOW scaling starts", requires CLOCK_SLOW;
-    COLD_HEAP_EVICT: Bool = "off", Gpu, Experimental, OnlyOne,
-        "Over the texture budget, also evicts textures heap entries still name once idle and retired on the GPU";
+    COLD_HEAP_EVICT: Bool = "off", Gpu, Deprecated, OnlyOne,
+        "Ignored, with a warning: evicting textures that heap entries still name panicked the graphics driver (#1070)";
     CONSOLE_COMPUTE: Bool = "off", Gpu, Experimental, Number,
         "Answers the console compute pipeline method 0x218 even when CONSOLE_PIPELINES=0";
     CONSOLE_PIPELINES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
+    COVER_AGAIN: Enum = "off", Gpu, Experimental, Value,
+        "1: slots out of date amid a submission are read again in one go for all commands to come; verify (expires 2027-01-27)", requires SLOT_RUNS;
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
     COVERED_LEVELS: Bool = "off", Gpu, Experimental, Number,
@@ -238,6 +272,8 @@ super::switches! {
         "Makes a covered texture copy again before a submission whose tables name it";
     COVERED_UNDER_WAY: Enum = "off", Gpu, Experimental, Value,
         "1: a covered texture copy stays while work the GPU has not finished names it; verify: logs those given up under it";
+    CREATIONS_FIRST: Bool = "off", Gpu, Experimental, Number,
+        "Textures made while a submission takes the queued views come before them, so none stays unmade (exp. 2027-01-27)";
     DEBUG_DEPTH_ALWAYS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of shader hash suffixes, `+w` also writes depth: their pipelines draw with depth test ALWAYS";
     DEBUG_FILL_INPUT: String = "unset", Gpu, Diagnostic, Value,
@@ -267,9 +303,11 @@ super::switches! {
     DUMP_DESC_DIR: String = "unset", Gpu, Diagnostic, Value,
         "Folder: writes guessed pipelines' register images and dumped description blobs as .bin files";
     DUMP_PRESENTS: List = "unset", Gpu, Diagnostic, Value,
-        "`<dir>,<frame>[,<frame>...]`: writes each listed present as present_<frame>.ppm after GPU completion (#59)";
+        "`<dir>[,real],<frame>[,...]`: writes each present as present_<frame>.ppm, and without real those generated between (#59)";
     DUMP_REFUSED: String = "unset", Gpu, Diagnostic, Value,
         "Folder: writes each shader container the native host cannot translate as <stage>_<hash>.bin";
+    DUMP_SHOWN: String = "unset", Gpu, Diagnostic, Value,
+        "Folder: while it holds a file `on`, saves and logs each picture PRESENT_INTERPOLATION shows, with depth and motion", requires PRESENT_INTERPOLATION;
     DUMP_STATE: Bool = "off", Gpu, Diagnostic, Set,
         "Also dumps the bytes behind the host pointers at the end of each stage slot", requires DUMP_DESC;
     DUMP_TARGETS: List = "unset", Gpu, Diagnostic, Value,
@@ -282,10 +320,18 @@ super::switches! {
         "1 uses multiply hashing for hot GPU cache and residency lookup keys (#537, expires 2026-12-16)";
     FENCE_OFFLOCK: Bool = "off", Gpu, Experimental, OnlyOne,
         "Poll, wait and signal idle fences without the title lock (#1023, expires 2026-12-31)";
+    FILMS_EACH_SUBMISSION: Bool = "off", Gpu, Experimental, Number,
+        "Each submission looks at all movie planes before its work: no movie shows green or old bytes (exp. 2027-01-27)";
+    FILMS_FAST_LOOK: Enum = "off", Gpu, Experimental, Value,
+        "1 batches movie plane samples under one pool lock, verify checks against the original probes (exp. 2027-01-10)", requires FILMS_EACH_SUBMISSION;
+    FIRST_DRIVE: Int = "unset", Gpu, Experimental, Value,
+        "First start: all programs of the player's copy are made before the title, by <n> threads (1: what fits; exp. 2027-01-26)", requires COMPUTE_AHEAD;
     FOLLOW_CHANGED: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 re-tests every heap view over title memory, not only views over ranges the pool table changed";
     FOLLOW_POOL_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 stops following heap buffer views of a pool run when the title maps other pool pages under them";
+    FOLLOW_TRIM: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: the index over buffer views gives back the room its lists no longer need (expires 2027-01-26)";
     FRAME_PACE_TARGET: Int = "8", Gpu, Experimental, Value,
         "In-flight command buffers a present waits down to before the next frame, 0..=42 (#1023, expires 2026-12-24)";
     GD_DIRECT: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -296,10 +342,16 @@ super::switches! {
         "1: buffer views carry their console descriptor in the heap slot; 0: CPU mirror only; verify: compare both (#46, #173)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
+    EXACT_FENCES: Enum = "0", Gpu, Experimental, Value,
+        "1: a pass waits only for the passes whose memory it shares; verify: today's order, checked (exp. 2027-01-25)";
+    EXACT_ORDER: Enum = "0", Gpu, Experimental, Value,
+        "1: a compute wave waits only for the waves whose memory it shares; verify: today's order, checked (exp. 2027-01-25)";
     EXPOSURE_REALTIME: Bool = "off", Gpu, Experimental, OnlyOne,
         "Steps the auto-exposure shader by the recent present interval (#627)";
     GRAPHICS_BUDGET_MS: Int = "unset", Gpu, Experimental, Value,
         "Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627)";
+    GROWN_RESIDENT: Enum = "off", Gpu, Experimental, Value,
+        "1: textures made again are resident before entries show them, the old ones for running work; verify (exp. 2027-01-26)";
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HELD_ARRIVE: Enum = "off", Gpu, Experimental, Value,
@@ -310,6 +362,12 @@ super::switches! {
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
+    KEEP_COVER: Bool = "off", Gpu, Experimental, OnlyOne,
+        "With SLOT_RUNS, a submission's slots stay read if the title maps pages that none of them shows (expires 2027-01-25)", requires SLOT_RUNS;
+    KEEP_COVER_LOCAL: Enum = "off", Gpu, Experimental, Value,
+        "1 skips late commands with clean tables and counts causes of lost cover; verify compares gaps (#15, expires 2027-01-10)", requires KEEP_COVER;
+    KEEP_COVER_WIDE: Enum = "off", Gpu, Experimental, Value,
+        "1: also over slots of memory not noted and maps during the read; verify compares each slot (exp. 2027-01-26)", requires KEEP_COVER;
     KEEP_TYPED_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a table read again can make a typed view that an earlier command reads a plain buffer (expires 14 days after merge)";
     LIGHT_LAYERS: Bool = "off", Gpu, Experimental, Number,
@@ -320,8 +378,16 @@ super::switches! {
         "0 restores list recording under the title lock instead of the list-local path";
     LIST_TARGETS_LOCAL: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: sync and submit holds skip the deferred timer refresh (#167); targets and clears are recorded off TITLE always (#148)";
+    LOADED_BATCH: Enum = "off", Gpu, Experimental, Value,
+        "1: late pool uploads share a Metal wait; verify compares pixels with individual uploads (#23, expires 2027-01-10)", requires LOADED_ENTRIES;
+    LOADED_ENTRIES: Bool = "off", Gpu, Experimental, Number,
+        "A table entry keeps what it shows until the placed texture it names next has its contents";
+    LOADED_RESIDENT: Enum = "off", Gpu, Experimental, Value,
+        "1: textures of held entries are resident before these show them, old ones for running work; verify (exp. 2027-01-26)";
     LOAD_BEFORE_WRITE: Bool = "on", Gpu, KillSwitch, Number,
         "A GPU-writable texture made after a submission's sync takes its first upload before that submission's work";
+    LOST_WRAPS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: a view slot the title emptied lets go of the buffer made over scattered title pages for it (expires 2027-01-26)";
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
     MAX_FPS: Int = "unset", Gpu, Experimental, Value,
@@ -338,8 +404,12 @@ super::switches! {
         "0 mirrors each descriptor of a range one at a time instead of as a batch";
     MIRROR_CACHE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 disables the bounded descriptor-content cache, so each changed slot is decoded again";
+    MIRROR_CACHE_KEEP: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: the descriptor-content cache keeps the entries the last frames used when it is full, not none (expires 2027-01-25)";
     MIRROR_CACHE_LIMIT: Int = "8192", Gpu, Experimental, Value,
         "Entries in the descriptor-content cache; unset, 0 or not a number gives 8192";
+    MIRROR_INDEX_TRIM: Enum = "off", Gpu, Experimental, Value,
+        "1: the index of the descriptor-content cache is made anew before it outgrows the cache; verify (expires 2027-01-27)";
     MIRROR_DEFER: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 takes the title lock at each device descriptor creation and copy instead of deferring it";
     NAMES_ONCE_A_FRAME: Enum = "1", Gpu, Experimental, Value,
@@ -366,18 +436,26 @@ super::switches! {
         "1 skips duplicate unordered key writes per submission. verify compares legacy (#1, expires 2026-12-17)";
     NOTE_WRITTEN_MEMO: Enum = "1", Gpu, Experimental, Value,
         "1 decodes unordered-access keys in place, cached for clean tables; verify compares ordered keys (#537, exp. 2026-12-16)";
+    ONE_ADDRESS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: ray structure builds read title memory through the buffer it was written through (expires 2027-01-25)";
+    OWN_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: a title range of 64 MB or more over scattered pages gets a pool, and one GPU address, of its own (expires 2027-01-25)";
     PAIRED_WAVES: Bool = "on", Gpu, KillSwitch, Value,
         "0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves";
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic, Set,
         "Ends a compute pass where the program changes, so pass timing ranks programs, not passes";
     PLACED_AGAIN: Bool = "off", Gpu, Experimental, OnlyOne,
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
+    PLACED_INDEX: Enum = "off", Gpu, Experimental, Value,
+        "1: finds overlapping placed textures with an interval index; verify: compares with the full search (expires 2027-01-10)";
     PLACED_SHARE: Bool = "off", Gpu, Experimental, Number,
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
+    PLACED_SIZES: Enum = "off", Gpu, Experimental, Value,
+        "1: a placement looks up only the placed textures long enough to reach it; verify: compares (expires 2027-01-25)";
     PLAIN_READS: Bool = "on", Gpu, KillSwitch, Number,
         "Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15)";
     POOL_CHUNKS: Enum = "0", Gpu, Experimental, Value,
-        "Wrap title pools in lazy sub-pool chunks instead of whole pools (0: off, 1: 4 MiB, 2: 16 MiB, 3: 8 MiB)";
+        "Wrap title pools in lazy pieces instead of whole (0: off, 1: 4 MiB, 2: 16 MiB, 3: 8 MiB, 4: 2 MiB, 5: 1 MiB)";
     POOL_MAP_SIGNATURE: Enum = "1", Gpu, Experimental, Value,
         "1 hashes the resolved mapping without a second lookup. verify compares (#537, expires 2026-12-16)";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,
@@ -422,6 +500,8 @@ super::switches! {
         "1: a clear is done by the pass that draws next; verify writes a wrong value first (#526, expires 14 days after merge)";
     RESOURCE_REGISTRY: Enum = "1", Gpu, Experimental, Value,
         "1 checks live resources in a sharded registry instead of safe_read; verify compares (#1, expires 2026-12-17)";
+    ROOT_STRETCH: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: with POOL_CHUNKS, a root address in no known buffer shows the mapped memory around it (expires 2027-01-26)", requires POOL_CHUNKS;
     RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables layered and same-family color attachment views (#528, expires 7 days after merge)";
     SAMPLER_REDUCTION: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -448,8 +528,14 @@ super::switches! {
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SLOT_COPIES: Bool = "off", Gpu, Experimental, OnlyOne,
         "With SLOT_RUNS, views the title copied are read as a submission's slots are, most without a stamp (expires 2027-01-25)", requires SLOT_RUNS;
+    SLOT_NAMED: Bool = "off", Gpu, Experimental, OnlyOne,
+        "With SLOT_VIEWS, buffers that a slot names by a view's number are written without a stamp each too (expires 2027-01-25)", requires SLOT_VIEWS;
+    SLOT_PIECES: Bool = "off", Gpu, Experimental, OnlyOne,
+        "SLOT_RUNS, and what needs it, also acts with POOL_CHUNKS; SLOT_RUNS=verify compares there too (expires 2027-01-26)", requires SLOT_RUNS;
     SLOT_RUNS: Enum = "off", Gpu, Experimental, Value,
         "1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15)";
+    SLOT_THREADS: Enum = "0", Gpu, Experimental, Value,
+        "With SLOT_RUNS, 2-6 threads read a submission's slots, 1: all there are; verify compares with one (exp. 2027-01-26)", requires SLOT_RUNS;
     SLOT_VIEWS: Bool = "off", Gpu, Experimental, OnlyOne,
         "With SLOT_RUNS, cached views, empty slots and small strides are written without a stamp each too (expires 2027-01-15)", requires SLOT_RUNS;
     SMALL_CUTS: Enum = "0", Gpu, Experimental, Value,
@@ -460,16 +546,22 @@ super::switches! {
         "frame: a present waits for the one before it to run, and the queue has no 48-job bound (#167, expires 2027-01-07)";
     SUBMIT_THREAD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Runs submissions, queue signals and waits, and presents on a \"baremetal submit\" thread behind a bounded queue (macOS)";
+    SPAN_INDEX: Enum = "off", Gpu, Experimental, Value,
+        "1 finds buffers over scattered title ranges by address, not by a walk over all; verify compares (expires 2027-01-26)";
     SPAN_PRUNE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16)";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each submission's CPU time, split into prep and encode+commit";
+    SYNC_NAMED_AHEAD: Bool = "off", Gpu, Experimental, OnlyOne,
+        "With SYNC_NAMED_THREADS, all 6 threads scan a submission, and are woken when it begins (expires 2027-01-25)", requires SYNC_NAMED_THREADS;
     SYNC_NAMED_OFFLOCK: Enum = "off", Gpu, Experimental, Value,
         "1: a thread scans submissions for texture names early. verify also scans locked (#1023, expires 2027-01-07)";
     SYNC_NAMED_THREADS: Enum = "0", Gpu, Experimental, Value,
         "1-6: how many threads scan a submission for texture names. verify also scans the old way (#1023, expires 2027-01-07)";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: texture probe reads run under the title lock again instead of off the lock";
+    TABLE_PAGES: Enum = "off", Gpu, Experimental, Value,
+        "1: after the title mapped pages, only their entries of the shaders' page table are made; verify (expires 2027-01-25)", requires MEMORY_TABLE_FAST;
     TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset", requires BAKE_SOURCES;
     TABLE_TEXTURE_INDICES_FROM_VIEWS: Bool = "off", Gpu, Experimental, Number,
@@ -478,20 +570,32 @@ super::switches! {
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TABLE_CLEAN_RANGES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a descriptor table that overlaps entries already found clean in a submission is read whole again";
+    TARGETS_LET_GO: Enum = "off", Gpu, Experimental, Value,
+        "Pictures after which a render target that nothing names and that holds only zeros is let go; verify (expires 2027-01-26)";
+    TARGETS_PACK: Enum = "off", Gpu, Experimental, Value,
+        "Pictures after which a drawn target that nothing names is kept packed; verify (expires 2027-01-26)", requires TARGETS_LET_GO;
+    TEXELS_STAY: Enum = "off", Gpu, Experimental, Value,
+        "1: a typed view read again stays a texel buffer for earlier work; verify: makes each anew too (expires 2027-01-26)";
     TEXTURE_AT_USE: Enum = "off", Gpu, Experimental, Value,
         "1: compares small linear textures the CPU rewrites at each submission; verify: logs old copies read; check: both";
+    TEXTURE_AT_USE_FAST: Enum = "off", Gpu, Experimental, Value,
+        "Cheaper TEXTURE_AT_USE. 1: in pieces; 2: threads share them; 3: those without memory too; verify (expires 2027-01-26)", requires TEXTURE_AT_USE;
     TEXTURE_BACK: Enum = "water", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_BACK_WATER_ALIGNED: Bool = "off", Gpu, Experimental, Number,
         "Needs 64 KiB alignment for water height copy-back in render XOR layout (from foxhound, #22, expires 2026-12-16)";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
+    TEXTURE_HASH_REUSE: Enum = "off", Gpu, Experimental, Value,
+        "1 reuses hashes for blank textures and whole-span parts. verify checks against fresh hashes (#14, expires 2027-01-10)";
     TEXTURE_HELPERS: Bool = "on", Gpu, KillSwitch, Number,
         "Reuse texture read workers for upload batches and large probe rounds (#705, review by 2026-12-15)";
     TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
         "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
+    TEXTURE_SPLIT: Enum = "off", Gpu, Experimental, Value,
+        "1 shares a large texture among spare helpers; verify compares; trace only measures batches (#14, expires 2027-01-10)";
     TEXTURE_SUBRESOURCE_SYNC: Bool = "on", Gpu, Experimental, UnlessZero,
         "1 hashes, uploads and copies back texture memory by mip and array slice, only the changed ones (#14, expires 2026-12-17)";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -518,6 +622,14 @@ super::switches! {
         "Logs the descriptor table entries the host mirrors again; sites also logs the title's store sites";
     TRACE_DISPATCH_FLAGS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs the first dispatch with each flags value and its unknown bits, and the first type-105 indirect one";
+    TRACE_DRAW_CORNERS: List = "unset", Gpu, Diagnostic, Value,
+        "16-hex shader hashes: lists what the first 200 draws of those programs are made of and who asked for them";
+    TRACE_DRAW_TABLES: List = "unset", Gpu, Diagnostic, Value,
+        "16-hex pixel shader hashes: whether the table entries of their draws show what the title's records name";
+    TRACE_EARLY_REUSE: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "Counts slots, constants and values that change under a submission the GPU has not finished", requires SLOT_RUNS;
+    TRACE_EMPTY_TEXTURES: Bool = "off", Gpu, Diagnostic, Number,
+        "Logs each texture a draw names by a heap index while it is not read yet or all zero, and when it is filled";
     TRACE_EXPOSURE: Bool = "off", Gpu, Diagnostic, SetNotZero,
         "Logs each jump of the title's automatic exposure, with the values and what changed around it";
     TRACE_FLOW: List = "unset", Gpu, Diagnostic, Value,
@@ -574,6 +686,8 @@ super::switches! {
         "<first present>,<count>: logs pipeline skips per present in that window; bad values warn and stay off";
     TRACE_PIPES: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each guessed render pipeline's depth, stencil and blend state, rect_strip and page_table";
+    TRACE_PLACED: Bool = "off", Gpu, Diagnostic, Number,
+        "Splits a texture placement's time into its steps (placed_*); once a second, the threads that waited for the title lock", requires TRACE_FRAME_TIME;
     TRACE_PRESENT: Int = "unset", Gpu, Diagnostic, Value,
         "Logs draws into presented textures: the first, then every <n>th (0 acts as 1), at most 12";
     TRACE_RECORDS: List = "unset", Gpu, Diagnostic, Value,
@@ -592,6 +706,8 @@ super::switches! {
         "Adds a shader and Metal library cache hit and miss line to each 64-frame log";
     TRACE_SILENT: Bool = "off", Gpu, Diagnostic, Number,
         "Counts the places the host gives the GPU zeros instead of what the title asked, logged every 2 s";
+    TRACE_SLOT_ROUNDS: Bool = "off", Gpu, Diagnostic, Number,
+        "One line a submission whose slots were read more than once: what moved, and which entries of unchanged slots changed", requires SLOT_RUNS;
     TRACE_STALE: Int = "unset", Gpu, Diagnostic, Value,
         "Every <seconds> (5 if not a positive number) checks that heap entries match title memory";
     TRACE_STREAM: Bool = "off", Gpu, Diagnostic, Set,
@@ -608,6 +724,8 @@ super::switches! {
         "Logs each twin copy and the kind of command it precedes";
     TRACE_UNMAPPED_LEVELS: Bool = "off", Gpu, Diagnostic, Set,
         "Every 64 submissions logs the bytes of texture mip levels whose title pages are all unmapped";
+    TRACE_VERTEX_WAIT: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "Counts render passes needing a vertex wait, free draws and unresolved tables on the frame time line";
     TRACE_WARM_FAILS: Bool = "off", Gpu, Diagnostic, Number,
         "Logs the name and Metal error of each compute pipeline that fails in the warm-up before the title";
     TRACE_WATCH: Bool = "off", Gpu, Diagnostic, Set,
@@ -630,12 +748,18 @@ super::switches! {
         "A dispatch marks GPU-written only the table entries its shader declares, not at least 16";
     UNORDERED_NOW_KB: Int = "1024", Gpu, Experimental, Value,
         "KiB of UAV-only textures made from view-heap records at heap creation, 1024 = 1 MiB (from foxhound, #230, exp. 12-16)";
+    UNSEEN_WAITS: Bool = "off", Gpu, Experimental, Number,
+        "A placed view that no entry shows leaves its address to the texture there until an entry shows it";
     VALUE_EVENTS: Enum = "0", Gpu, Experimental, Value,
         "1: an event a queue for memory values; 2: also no limit on waits; verify: 2, checked (#23, expires 14 days after merge)";
+    VERTEX_STRIDE: Enum = "0", Gpu, Experimental, Value,
+        "count: counts draws bound with another vertex stride than the layout's; 1: draws them with theirs (expires 2027-01-26)";
     VIEWS_RECLAIM: Bool = "off", Gpu, Experimental, SetNotZero,
         "Frees view-table entries of memory views and constant buffers that no view heap names (#53, expires 14 days after merge)";
     VOLUME_UAV_RANGE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: bounds Texture3D UAV access to the descriptor W range (#528, expires 14 days after merge)";
+    WHOLE_WIRES: Bool = "off", Gpu, Experimental, Number,
+        "The border of thin cables comes in four times as fast: whole lines at 720 inside, as on the console (exp. 2027-01-25)";
     WRITTEN_BEFORE_SYNC: Bool = "off", Gpu, Experimental, Number,
         "Textures earlier dispatches wrote stop taking title memory before the next sync, not after it";
 
@@ -643,7 +767,9 @@ super::switches! {
     AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
         "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
     CHECK_EARLY: Enum = "0", Metal, Experimental, Value,
-        "1 checks indirect records of a wave or draw pass beside the wave before, if final; verify compares (expires 2027-01-25)";
+        "1 checks a wave's indirect records beside the wave before, where they are final; verify compares (expires 2027-01-25)";
+    COMPILE_AGAIN: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: a pipeline that compiles for over 60 s is used once it is made, not refused for the whole run (expires 2027-01-26)";
     COMPUTE_BARRIER_AFTER: List = "off", Metal, Experimental, Value,
         "Own compute barriers only after listed programs, no range analysis: 1 or hashes (#526, expires 14 days after merge)", requires COMPUTE_BUFFER_BARRIERS;
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
@@ -663,9 +789,11 @@ super::switches! {
     CONCURRENT_COMPUTE: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 opens Metal compute encoders as serial instead of concurrent";
     COUNT_GREEN: Bool = "off", Metal, Diagnostic, Set,
-        "Probes nine pixels per presented frame, counts blank-movie green frames, logs present pacing each second";
+        "Probes nine pixels per presented frame, counts blank-movie green frames, names black ones, logs pacing each second";
     DEBUG_MESH_DEPTH_ONLY: Bool = "off", Metal, Diagnostic, Set,
         "Refuses mesh pipelines that have a pixel stage, so only depth-only mesh passes draw";
+    DISPLAY_SYNC: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: a picture waits for the screen's refresh and never changes in the middle of one; logs when (expires 2027-01-25)";
     DUMP_MESH_PAIRS: String = "unset", Metal, Diagnostic, Value,
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
     ENCODE_DISPATCHES: Enum = "off", Metal, Experimental, Value,
@@ -674,6 +802,10 @@ super::switches! {
         "1: with ENCODE_THREAD, that thread turns draws into Metal calls too; verify: compares them (#1023, expires 2027-01-08)";
     ENCODE_LET_GO: Bool = "off", Metal, Experimental, OnlyOne,
         "1: the encode thread frees the textures and buffers finished command buffers held (#1023, expires 2027-01-08)", requires ENCODE_THREAD;
+    ENCODE_PASSES: Enum = "off", Metal, Experimental, Value,
+        "1: with ENCODE_THREAD, it makes whole render passes, dispatches and frees; verify: compares (expires 2027-01-25)";
+    ENCODE_SUBMISSION: Enum = "off", Metal, Experimental, Value,
+        "1: that thread builds a submission's pass lists and encodes them whole; verify: compares (expires 2027-01-27)", requires ENCODE_THREAD;
     ENCODE_THREAD: Enum = "off", Metal, Experimental, Value,
         "1: a thread makes and commits the Metal calls a submission records; inline: at commit (#1023, expires 2027-01-07)";
     FAST_ORDER: Enum = "0", Metal, Experimental, Value,
@@ -682,22 +814,32 @@ super::switches! {
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     FRAME_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,
         "Commit half of a 16+ pass submission before encoding the rest (#23, expires 2026-12-16)";
+    MARK_UNREADY: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "Entries whose texture is not resident for running work yet name one of a colour that tells why (exp. 2027-01-26)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
-        "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 24 GiB+, pool 48 GiB+ (#530, review by 2026-12-15)";
+        "0: per encoder; heap: heap sets; pool: +pool; other: +pool >16 GiB. Unset: heap, +pool from 48 GiB (#530)";
     METAL_RT: Bool = "off", Metal, Experimental, OnlyOne,
         "Builds Metal acceleration structures beside the title's own (WinMac port, expires 14 days after merge)";
     METAL_RT_CENSUS: Bool = "off", Metal, Diagnostic, OnlyOne,
         "Logs sizes, formats, distances and unchanged inputs of the structures built, and which top levels are used (CPU cost)", requires METAL_RT;
     METAL_RT_HOLD: Bool = "off", Metal, Diagnostic, OnlyOne,
         "For measuring what the structures cost: none is built again, and every ray misses", requires METAL_RT;
+    METAL_RT_LET_GO: Enum = "off", Metal, Experimental, Value,
+        "1: old ray structures go, built again when a ray needs them; verify: keeps few; count: what it wins (expires 2027-01-25)", requires METAL_RT;
+    METAL_RT_ROOMS_GO: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: memory to build ray structures in goes when no build took it for 5 to 10 seconds (expires 2027-01-26)", requires METAL_RT;
     METAL_RT_REFIT: Bool = "off", Metal, Experimental, OnlyOne,
         "Refits a bottom level the title updates where it stands instead of building it again (expires 14 days after merge)", requires METAL_RT;
     METAL_RT_REFIT_BUNCH: Bool = "off", Metal, Experimental, OnlyOne,
         "Full builds of refitted bottom levels in every fourth frame only, each in every 16th (expires 14 days after merge)", requires METAL_RT_REFIT;
+    METAL_RT_REFIT_PAUSE: Enum = "60", Metal, Experimental, Value,
+        "Seconds without refits after a slow ray command buffer; 0: none (tests); grow: 5, doubling up to 60 (expires 2027-01-26)", requires METAL_RT_REFIT;
     METAL_RT_TOP_REFIT: Int = "0", Metal, Experimental, Value,
         "Refits of a top level in a row before a full build (12 is a good value; WinMac port, expires 14 days after merge)", requires METAL_RT;
+    METAL_RT_ZERO_TINY: Bool = "off", Metal, Experimental, OnlyOne,
+        "Corner numbers under 1e-30 become 0 ahead of a structure build (a refit over them is slow; expires 14 days after merge)", requires METAL_RT;
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,
@@ -714,12 +856,22 @@ super::switches! {
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
     PASS_TIMING: Enum = "off", Metal, Diagnostic, Value,
         "1 logs the slowest passes by GPU time every 10 s; summary files all of it by pass class (summary/8: one frame in 8)";
+    PLACED_LET_GO: Enum = "off", Metal, Experimental, Value,
+        "1: keep retired placed textures for release on the encode thread; verify: compare retained objects (expires 2027-01-26)", requires ENCODE_LET_GO;
+    PRESENT_BESIDE: Enum = "off", Metal, Experimental, Value,
+        "Lets the title work beside made pictures. 1: they read a copy of its depth; 2: on a queue of their own (exp. 2027-01-27)", requires PRESENT_INTERPOLATION;
     PRESENT_INTERPOLATION: Enum = "off", Metal, Experimental, Value,
-        "check: encode a MetalFX in-between frame per present, log counts; on: also show it (#153, expires 14 days after merge)";
+        "MetalFX picture before each present; check: count, on: show, scene: made without UI (#153, expires 14 days after merge)";
+    PRESENT_LOWER_EDGE: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: with scene, a shadow that stands still shows no second edge at the bottom of made pictures (expires 2027-01-26)", requires PRESENT_INTERPOLATION;
+    PRESENT_ROAD_EDGE: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: with scene, mends the edges of made pictures at speed; replaces the lower edge (expires 2027-01-26)", requires PRESENT_INTERPOLATION;
     QUEUE_FENCE: Bool = "off", Metal, Experimental, OnlyOne,
         "1: the command buffers of a queue order their encoders with one fence, not a new one each (#1023, expires 2027-01-08)";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    RESIDENCY_DEAD_LIST: Enum = "off", Metal, Experimental, Value,
+        "1 queues sticky deaths (AB_SCHEDULE); verify compares and uses the walk (#530, expires 14 days after merge)";
     TEXBUF_WINDOW: Bool = "on", Metal, KillSwitch, Number,
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
@@ -733,11 +885,15 @@ super::switches! {
     TRACE_GATE: Bool = "off", Metal, Diagnostic, Number,
         "Records the largest dispatch record each gate let run or stopped and logs it once a second";
     TRACE_GPU_FAILS: Enum = "unset", Metal, Diagnostic, Value,
-        "Any value labels command buffers and reports GPU failures; names keeps labels without encoder execution status";
+        "encoders or times (/2: every 2nd frame) names the encoder a failed, slow or stuck buffer is in; 1 or names labels them";
     TRACE_INDIRECT_GPU: List = "unset", Metal, Diagnostic, Value,
         "Logs indirect dispatch group counts as the GPU left them; comma/space list of 8-16 hex hashes, 1 means all";
+    TRACE_PIPELINE: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "Frame time with three simulated submit splits, queue readiness and time holding the title lock after residency";
     TRACE_RESIDENCY: Bool = "off", Metal, Diagnostic, Number,
         "Times residency-set calls and commits; logs calls over 50 ms and a summary once a second";
+    TRACE_STREAMING: Bool = "off", Metal, Diagnostic, Number,
+        "Splits submit_held, sync_prepare, late loads, texture growth and the slot prepass on the submit thread", requires TRACE_FRAME_TIME;
 
     // Shader
     DEBUG_MISSING: Bool = "off", Shader, Diagnostic, Set,

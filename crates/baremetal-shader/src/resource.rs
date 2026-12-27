@@ -1163,7 +1163,7 @@ impl<'a> Tracer<'a> {
     /// What phi `t` holds in every lane that reads it: the one value its
     /// args bring along the edges some lane takes (a register set inside a
     /// region that only a skip no lane takes bypasses, as
-    /// `indirect_light_probes:CS_Alpha_Schedule`'s table address).
+    /// `aab1b3c7248ee5de`'s table address).
     fn joined_on_taken_edges(&self, t: Term) -> Option<Term> {
         let Term::Value(v) = t else { return None };
         let (b, i) = self.phis[v.0 as usize]?;

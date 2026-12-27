@@ -7,13 +7,25 @@
 //! of its frame. It does so for good once a program that still walks in software is dispatched, and
 //! the dispatches of such programs are left out until whole frames have been built again.
 //!
-//! `verify` leaves nothing out. It counts the builds that `1` would leave out (`bvh_skip`), the
-//! dispatches of programs that walk in software (`bvh_skip_walks`), and the draws and dispatches
-//! that are given one of those structures: by the builder itself (`bvh_skip_own`, which shows that
-//! the look finds them) and by any other program (`bvh_skip_readers`, named once each). A view of a
-//! structure counts where the program can read memory by the address in it. A program whose rays are
-//! queries has such views for the Metal structures they stand for: one that could also read them is
-//! counted by itself (`bvh_skip_query_views`) and named.
+//! `2` leaves out the rest as well, so that none of that builder's programs run: first builds,
+//! loaded structures, copies, and the sizes that the title asks for. Those are answered here. The
+//! title gives a copy as many bytes as it was told and looks at them no more, so the least that
+//! keeps structures apart will do, and its heap can only be emptier for it. There is no way back to
+//! what was never built: a program that walks in software is left out for good, which the log says.
+//! In a phase of a schedule with `1` the title's builder does what needs no other structure. That
+//! none of it has to run is WinMac's finding (sahib453/WinMac, GPL-3.0-or-later),
+//! crates/winmac-gpu/src/bvh.rs; its answer is the size of Metal's structure.
+//!
+//! `verify` leaves nothing out. It counts the builds that `1` would leave out (`bvh_skip`), what `2`
+//! would beside them (`bvh_skip_first`, `bvh_skip_copies`), copies of a structure that is smaller
+//! than what `2` would have answered (`bvh_skip_wrong`), the dispatches of programs that walk in
+//! software (`bvh_skip_walks`), and the draws and dispatches that are given one of those structures:
+//! by the builder itself (`bvh_skip_own`, which shows that the look finds them) and by any other
+//! program (`bvh_skip_readers`, named once each). A view of a structure counts where the program can
+//! read memory by the address in it. A program whose rays are queries has such views for the Metal
+//! structures they stand for: one that could also read them is counted by itself
+//! (`bvh_skip_query_views`) and named. Loaded structures are not looked for: they share their memory
+//! with all else that is loaded.
 // shortcut: what a program reads at an address in its data is not seen; the code of those named for
 // their queries has to be read for that, as it was for those that sort and shade hits.
 
@@ -23,7 +35,7 @@ use super::list::{Binding, Cmd, Root};
 use super::{ab, bvh_copy_trace, glue, rt, shaders};
 use crate::object::This;
 use baremetal_backend::resources::HeapKind;
-use baremetal_backend::structures::ALLOW_UPDATE;
+use baremetal_backend::structures::{ALLOW_UPDATE, COMPACTED, PERFORM_UPDATE};
 use baremetal_metal::frame_time::{Metric, count};
 use baremetal_shader::RootType;
 use baremetal_shader::emit::UserData;
@@ -31,15 +43,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-/// The D3D12 build flag of an update.
-const PERFORM_UPDATE: u32 = 0x20;
 /// Presents after which a structure that is not built any more is forgotten (`verify`): more than the
 /// title has frames in flight, as each of them may have its own.
 const FORGOTTEN: u64 = 8;
 
 /// A build description as the title's builder takes it: destination, inputs (level, flags, count,
-/// layout, descriptions), source, scratch, how many sizes are asked for, and more.
+/// layout, descriptions), source, scratch, how many sizes are asked for, where they are listed.
 type Description = [u32; 20];
+
+/// Sizes of one build that are answered at most; the title asks for one.
+const MOST_ASKS: u32 = 16;
 
 /// As at launch; the switch means something only where rays are queries and the builder runs.
 fn mode() -> PrepMode {
@@ -49,17 +62,38 @@ fn mode() -> PrepMode {
     }
     static MODE: OnceLock<PrepMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        if shaders::queries_on() && shaders::builder_runs() {
-            PrepMode::read(&baremetal_core::switches::BVH_SKIP)
-        } else {
+        if !shaders::queries_on() || !shaders::builder_runs() {
             PrepMode::Off
+        } else if all_is_set() {
+            PrepMode::On
+        } else {
+            PrepMode::read(&baremetal_core::switches::BVH_SKIP)
         }
     })
 }
 
-/// Whether the run was started with `1`: only then may a schedule switch it.
+fn all_is_set() -> bool {
+    #[cfg(test)]
+    if TEST_MODE.get().is_some() {
+        return TEST_ALL.get();
+    }
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| baremetal_core::switches::BVH_SKIP.value().trim() == "2")
+}
+
+/// Whether the run was started with `1` or `2`: only then may a schedule switch it.
 pub(super) fn at_launch() -> bool {
     mode() == PrepMode::On
+}
+
+/// Whether it was started with `2`.
+pub(super) fn all_at_launch() -> bool {
+    at_launch() && all_is_set()
+}
+
+/// Whether the title's builder is to do nothing at all now.
+fn all() -> bool {
+    all_at_launch() && ab::Switch::BvhSkipAll.enabled(true)
 }
 
 /// What is remembered of the builds left out, by presents.
@@ -110,28 +144,87 @@ fn every_frame(d: &Description) -> bool {
         }
 }
 
-/// The descriptions of a call of the title's builder that it still gets; `None` for all of them,
-/// where the title has them.
-pub fn kept(descriptions: u32, at: u64) -> Option<Vec<Description>> {
-    let verify = mode() == PrepMode::Verify;
-    if !verify && !ab::Switch::BvhSkip.enabled(at_launch()) || descriptions > rt::MOST_DESCRIPTIONS
-    {
+/// Whether the title's builder does not get `d`, in a run started with `2` or with `1`, and now with
+/// `all` left out or not. Started with `2` it never gets what starts from another structure or names
+/// some, as those may not have been built.
+fn left_out(d: &Description, two: bool, all: bool) -> bool {
+    let by_itself = d[2] != 0 && d[3] & PERFORM_UPDATE == 0;
+    every_frame(d) || all || two && !by_itself
+}
+
+/// The descriptions of a call of the title's builder on `list` that it still gets; `None` for all of
+/// them, where the title has them.
+pub fn kept(list: u64, descriptions: u32, at: u64) -> Option<Vec<Description>> {
+    let (verify, all_at_launch) = (mode() == PrepMode::Verify, all_at_launch());
+    let on = verify || all_at_launch || ab::Switch::BvhSkip.enabled(at_launch());
+    if !on || descriptions > rt::MOST_DESCRIPTIONS {
         return None;
     }
-    let mut all = vec![[0; 20]; descriptions as usize];
-    if at == 0 || !rt::read_into(at, &mut all) {
+    let mut descs = vec![[0; 20]; descriptions as usize];
+    if at == 0 || !rt::read_into(at, &mut descs) {
         return None;
     }
-    let out = all.iter().filter(|d| every_frame(d)).count();
-    let now = glue::presents();
+    let (all, now) = (all(), glue::presents());
+    let out = |d: &Description| left_out(d, all_at_launch, all);
     if verify {
-        note(&all, now);
-    } else if out == 0 || !STATE.leaves_out(now) {
+        note(&descs, now);
+    } else if !descs.iter().any(out) || !all_at_launch && !STATE.leaves_out(now) {
         return None;
     }
-    count(Metric::BvhSkip, out as u64);
-    all.retain(|d| !every_frame(d));
-    (!verify).then_some(all)
+    for d in descs.iter().filter(|d| verify || out(d)) {
+        if every_frame(d) {
+            count(Metric::BvhSkip, 1);
+            continue;
+        }
+        count(Metric::BvhSkipFirst, 1);
+        if d[12] != 0 {
+            count(Metric::BvhSkipSized, 1);
+            answer(list, d, verify);
+        }
+    }
+    descs.retain(|d| !out(d));
+    (!verify).then_some(descs)
+}
+
+/// Writes the sizes that `d` asks for, in order with the rest of `list`: the title has them copied
+/// to where it reads them some frames later. `verify` only looks at what is asked.
+fn answer(list: u64, d: &Description, verify: bool) {
+    let mut asks = vec![[0u32; 4]; d[12].min(MOST_ASKS) as usize];
+    let read = rt::read_into(rt::quad(d, 14), &mut asks);
+    let known = |ask: &&[u32; 4]| read && ask[2] == 0;
+    for ask in asks.iter().filter(known) {
+        if !verify {
+            glue::write_value(list as This, rt::quad(ask, 0), COMPACTED, 8);
+        }
+        count(Metric::BvhSkipSizes, 1);
+    }
+    let unknown = d[12] as usize - asks.iter().filter(known).count();
+    count(Metric::BvhSkipWrong, unknown as u64);
+}
+
+/// Whether the title's builder is not to take up the `structures` that the title has loaded.
+pub fn loads_left_out(structures: u32) -> bool {
+    let (verify, all) = (mode() == PrepMode::Verify, all());
+    if verify || all {
+        count(Metric::BvhSkipFirst, u64::from(structures));
+    }
+    all
+}
+
+/// Whether the title's builder is not to copy the structure at `source` to `dest`.
+pub fn copy_left_out(dest: u64, source: u64) -> bool {
+    let (verify, all_at_launch) = (mode() == PrepMode::Verify, all_at_launch());
+    if verify || all_at_launch {
+        count(Metric::BvhSkipCopies, 1);
+    }
+    if verify {
+        // The title has read its size: it stands in the header.
+        let size = rt::read::<2>(source).map_or(0, |[_, size]| size);
+        let wrong = bvh_copy_trace::header_size(size) < COMPACTED;
+        count(Metric::BvhSkipWrong, u64::from(wrong));
+        lock(&LEFT_OUT).insert(dest, (believed(size), glue::presents()));
+    }
+    all_at_launch
 }
 
 /// Whether a dispatch of `pipeline` is left out: its program walks in software what was not built.
@@ -150,11 +243,22 @@ pub(super) fn waits(pipeline: This, builder: bool) -> bool {
         return false;
     }
     count(Metric::BvhSkipWalks, 1);
+    if all_at_launch() {
+        static NAMED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        let program = crate::pipeline::compute_shader(pipeline).map(|p| p.hash.clone());
+        if let Some(program) = program.filter(|p| lock(&NAMED).insert(p.clone())) {
+            tracing::warn!(
+                program,
+                "bvh skip: a program walks the title's ray structures in software, which 2 never builds: it is left out for good"
+            );
+        }
+        return true;
+    }
     !verify && STATE.waits(glue::presents())
 }
 
-/// `verify`: the structures that `1` would leave out: their bytes and the present they were last
-/// built after, by title address.
+/// `verify`: the structures that `1` and `2` would leave out: their bytes and the present they were
+/// last built after, by title address.
 static LEFT_OUT: Mutex<BTreeMap<u64, (u64, u64)>> = Mutex::new(BTreeMap::new());
 /// `verify`: the builder's programs, by hash.
 static BUILDERS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -163,14 +267,26 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The bytes of a structure whose header holds `size`: only the header's own where that is no size, as
+/// something else has been written over it since. It gave up to 274 GB, and every view then met it.
+/// shortcut: a wrong size under `LARGEST` is believed; ask the title's heap if such alarms come back.
+fn believed(size: u32) -> u64 {
+    /// The title's heap for all of them holds 500 MiB.
+    const LARGEST: u64 = 64 << 20;
+    match bvh_copy_trace::header_size(size) {
+        bytes if bytes <= LARGEST => bytes,
+        _ => bvh_copy_trace::header_size(0),
+    }
+}
+
 fn note(all: &[Description], now: u64) {
     let mut left_out = lock(&LEFT_OUT);
     left_out.retain(|_, &mut (_, built)| built + FORGOTTEN > now);
-    for d in all.iter().filter(|d| every_frame(d)) {
+    for d in all {
         let at = rt::quad(d, 0);
         // Its header holds its size once it was built a first time.
         let bytes = match rt::read::<2>(at) {
-            Some([_, size]) if left_out.contains_key(&at) => bvh_copy_trace::header_size(size),
+            Some([_, size]) if left_out.contains_key(&at) => believed(size),
             _ => bvh_copy_trace::header_size(0),
         };
         left_out.insert(at, (bytes, now));
@@ -217,14 +333,14 @@ fn reader(program: &str, how: &'static str, at: u64) {
             program,
             how,
             at = format_args!("{at:#x}"),
-            "bvh skip: something is given a structure that 1 would leave out"
+            "bvh skip: something is given a structure that 1 or 2 would leave out"
         );
     }
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    /// `verify`: counts the programs of draw or dispatch `c` that are given a structure that `1`
-    /// leaves out, and a copy from one.
+    /// `verify`: counts the programs of draw or dispatch `c` that are given a structure that `1` or
+    /// `2` leaves out, and a copy from one.
     pub(super) fn count_structure_readers(&self, c: &Cmd<B>) {
         if mode() != PrepMode::Verify {
             return;
@@ -317,8 +433,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
 #[cfg(test)]
 thread_local! {
-    /// The mode on this thread.
+    /// The mode on this thread, and whether it is `2`.
     pub(super) static TEST_MODE: std::cell::Cell<Option<PrepMode>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -361,13 +478,22 @@ mod tests {
         let call = [
             every[0], stay[0], every[1], stay[1], every[2], stay[2], stay[3], stay[4], stay[5],
         ];
-        let kept = |d: &[Description]| kept(d.len() as u32, d.as_ptr() as u64);
+        let kept = |d: &[Description]| kept(0, d.len() as u32, d.as_ptr() as u64);
+        let header = [0u32, 3];
         for mode in [PrepMode::Off, PrepMode::Verify] {
             TEST_MODE.set(Some(mode));
             assert_eq!(kept(&call), None);
+            assert!(!copy_left_out(0x700, header.as_ptr() as u64) && !loads_left_out(1));
         }
-        assert!(lock(&LEFT_OUT).keys().copied().eq([0x100, 0x200, 0x300]));
+        assert!(
+            lock(&LEFT_OUT)
+                .iter()
+                .map(|(&at, &(bytes, _))| (at, bytes))
+                .eq((1..7).map(|k| (0x100 * k, 64)).chain([(0x700, 256)])),
+            "what 2 would leave out too, a copy with the bytes that its source has"
+        );
         TEST_MODE.set(Some(PrepMode::On));
+        assert!(!copy_left_out(0x700, 0x400) && !loads_left_out(1));
         assert_eq!(kept(&call).as_deref(), Some(&stay[..]));
         assert_eq!(kept(&every), Some(Vec::new()));
         assert_eq!(
@@ -406,7 +532,59 @@ mod tests {
             shaders::queries_on(),
             "everything is built again"
         );
+        TEST_ALL.set(true);
+        assert_eq!(waits(program, false), shaders::queries_on());
+        assert_eq!(kept(&call), Some(Vec::new()), "there is no way back");
+        TEST_ALL.set(false);
         TEST_MODE.set(None);
+    }
+
+    #[test]
+    fn with_2_nothing_is_left_to_the_titles_builder_and_the_title_gets_its_sizes() {
+        const SIZE: u64 = 0x7000;
+        let asks = [[SIZE as u32, 0, 0, 0], [0x8000, 0, 2, 0]];
+        let mut sized = build(0x400, BOTTOM, ALLOW_UPDATE, 0);
+        sized[12] = asks.len() as u32;
+        let at = asks.as_ptr() as u64;
+        (sized[14], sized[15]) = (at as u32, (at >> 32) as u32);
+        let update = build(0x500, BOTTOM, PERFORM_UPDATE, 0x400);
+        let call = [build(0x100, TOP, 0, 0), sized, update];
+
+        TEST_MODE.set(Some(PrepMode::On));
+        TEST_ALL.set(true);
+        let list = crate::list::test_list(false, std::ptr::null());
+        let kept = kept(list as u64, call.len() as u32, call.as_ptr() as u64);
+        assert_eq!(kept, Some(Vec::new()));
+        assert!(copy_left_out(0x600, 0x400) && loads_left_out(1));
+        TEST_ALL.set(false);
+        TEST_MODE.set(None);
+        // The title has the size copied to where it reads it, on the same list.
+        let written = glue::with_plain_list_inner(list, |l| {
+            l.list.copy_buffer_region(0x9000, SIZE, 8);
+            let mut size = [0xFF; 8];
+            for c in &l.list.cmds {
+                match *c {
+                    Cmd::Fill { dst, len, value } => {
+                        size[(dst - SIZE) as usize..][..len].fill(value);
+                    }
+                    Cmd::Copy { .. } => return u64::from_le_bytes(size),
+                    _ => panic!("nothing else is recorded"),
+                }
+            }
+            panic!("the copy is recorded")
+        });
+        assert_eq!(
+            written,
+            Some(COMPACTED),
+            "and nothing for a size of another kind"
+        );
+
+        // A phase with `1` in the same run: only what needs no other structure.
+        assert_eq!(call.map(|d| left_out(&d, true, false)), [true, false, true]);
+        assert_eq!(
+            call.map(|d| left_out(&d, false, false)),
+            [true, false, false]
+        );
     }
 
     #[test]
@@ -423,6 +601,12 @@ mod tests {
             [true, true, true, false]
         );
         assert!(!s.leaves_out(4));
+    }
+
+    #[test]
+    fn a_header_that_is_none_any_more_makes_no_large_structure() {
+        assert_eq!([0, 3, 100_000].map(believed), [64, 256, 6_400_064]);
+        assert_eq!([0x3f80_0000, u32::MAX].map(believed), [64, 64]);
     }
 
     #[test]

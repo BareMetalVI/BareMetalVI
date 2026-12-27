@@ -272,6 +272,7 @@ fn native_half_multiply_adds_round_once_on_the_gpu() {
 
 #[test]
 fn the_f32_path_double_rounds_where_native_halves_do_not() {
+    if super::ran_without_shader_opt("f16_fma_tests::the_f32_path_double_rounds_where_native_halves_do_not") { return }
     // Without `native_f16`, the multiply-add is an f32 one narrowed to a half: TIE lands on the
     // halfway point and goes to even.
     let cs = translate_io(
@@ -293,6 +294,7 @@ fn the_f32_path_double_rounds_where_native_halves_do_not() {
 
 #[test]
 fn native_halves_declare_native_16_bit_types() {
+    if super::ran_without_shader_opt("f16_fma_tests::native_halves_declare_native_16_bit_types") { return }
     let sfi0 = |cs: &HostShader| {
         let c = baremetal_shader::Container::parse(&cs.dxil).expect("container");
         let data = c.part(baremetal_shader::FourCC::SFI0).expect("SFI0").data;
@@ -354,6 +356,7 @@ const ACC_TIE: [u16; 4] = [0x51E0, 0x51E0, 0x0400, 0x0400];
 
 #[test]
 fn packed_multiply_add_preserves_the_f32_path_when_disabled() {
+    if super::ran_without_shader_opt("f16_fma_tests::packed_multiply_add_preserves_the_f32_path_when_disabled") { return }
     let shader = translate_io(
         PACKED_FMA,
         4,
@@ -509,6 +512,7 @@ const SUMS: &[u32] = &[
 /// rounded toward zero, the native option changes nothing.
 #[test]
 fn native_half_sums_and_products_give_the_f32_paths_bits() {
+    if super::ran_without_shader_opt("f16_fma_tests::native_half_sums_and_products_give_the_f32_paths_bits") { return }
     let cases: Vec<[u16; 4]> = inputs(4 * 64 * 256).chunks(4).map(|h| [h[0], h[1], h[2], h[3]]).collect();
     let made = |words: &[u32], native_f16| translate_io(words, 4, 0, 64, Options { native_f16, ..shaders::options() });
     let (plain, native) = (made(SUMS, false), made(SUMS, true));
@@ -530,4 +534,61 @@ fn native_half_sums_and_products_give_the_f32_paths_bits() {
     let mut rtz = FMA16.to_vec();
     rtz.insert(6, 0xBFA4_000C);
     assert!(made(&rtz, true).dxil == made(&rtz, false).dxil, "a multiply-add toward zero");
+}
+
+/// Bit 65536 of `BAREMETAL_SHADER_OPT` is `native_f16` for compute. Next to the launch form it makes no
+/// infinity and no NaN of a number (near the largest half it makes a number of an infinity, as the
+/// console does), and moves a number by one step at most.
+#[test]
+fn the_native_halves_of_the_bit_stay_next_to_the_launch_form() {
+    if super::ran_without_shader_opt("f16_fma_tests::the_native_halves_of_the_bit_stay_next_to_the_launch_form") { return }
+    // (2 - 2^-9) * (8 + 2^-7) + 65504 is 2^-16 below 65520, from where a half is an infinity.
+    const UNDER: [u16; 4] = [0x3FFE, 0x4801, 0x7BFF, 0x7BFF];
+    const EDGES: [u16; 14] = [
+        0x0000, 0x0001, 0x01FF, 0x03FF, 0x0400, 0x0401, 0x3BFF, 0x3C00, 0x3C01, 0x4801, 0x7BFE, 0x7BFF, 0x7C00, 0x7E00,
+    ];
+    let mut cases = vec![UNDER];
+    for a in EDGES {
+        for b in EDGES {
+            for c in EDGES {
+                cases.extend([[a, b, c, c ^ 0x8000], [a ^ 0x8000, b, c, c ^ 0x8000]]);
+            }
+        }
+    }
+    cases.extend(inputs(4 * 8192).chunks(4).map(|h| [h[0], h[1], h[2], h[3]]));
+    let made = |words: &[u32], native_f16, shader_opt| {
+        translate_io(words, 4, 0, 64, Options { native_f16, shader_opt, ..shaders::options() })
+    };
+    // A half's place among all numbers from the lowest to the highest, both zeros at 0.
+    let place = |h: u16| if h & 0x8000 != 0 { -i32::from(h & 0x7FFF) } else { i32::from(h) };
+    let number = |h: u16| h & 0x7C00 != 0x7C00;
+    let (mut moved, mut denormals) = (0, 0);
+    for words in [FMA16, PACKED_FMA, SUMS] {
+        let (today, bit) = (made(words, false, 0), made(words, false, 65536));
+        assert!(bit.dxil != today.dxil && bit.dxil == made(words, true, 0).dxil);
+        assert!(bit.dxil == made(words, false, 65536 | 8388608).dxil, "loose maths leaves halves alone");
+        let (today, bit) = (run(&today, &cases), run(&bit, &cases));
+        if today.is_empty() {
+            return; // no converter
+        }
+        if words != SUMS {
+            assert_eq!([today[0][0] as u16, bit[0][0] as u16], [0x7C00, 0x7BFF], "just under the first infinity");
+        }
+        for (case, (today, bit)) in cases.iter().zip(today.iter().zip(&bit)) {
+            for op in 0..8 {
+                let half = |r: &[u32; 4]| (r[op / 2] >> (16 * (op % 2))) as u16;
+                let (t, b) = (half(today), half(bit));
+                let right = match (number(t), number(b)) {
+                    (true, true) => (place(t) - place(b)).abs() <= 1,
+                    (true, false) => false,
+                    (false, true) => t & 0x7FFF == 0x7C00 && b & 0x7FFF == 0x7BFF && (t ^ b) & 0x8000 == 0,
+                    (false, false) => t == b || is_nan(t) && is_nan(b),
+                };
+                assert!(right, "op {op} of {case:x?}: {b:04x} next to {t:04x}");
+                moved += u32::from(number(t) && t != b);
+                denormals += u32::from(b & 0x7C00 == 0 && b & 0x3FF != 0);
+            }
+        }
+    }
+    assert!(moved > 0 && denormals > 1000, "{moved} moved, {denormals} denormal results");
 }

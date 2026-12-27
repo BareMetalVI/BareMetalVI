@@ -39,7 +39,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Block {
     size: usize,
     apu: u32,
+    /// Where the allocator's memory begins, less than the alignment before the block.
+    from: usize,
     layout: Layout,
+    /// It has pages of its own (`BAREMETAL_FRESH_PAGES`), not malloc's.
+    fresh: bool,
 }
 
 struct Heap {
@@ -100,17 +104,33 @@ impl Heap {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
-    let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
+    // Over the allocator's own alignment Rust zeroes a block itself, and so touches all of its
+    // pages, also those the title never writes (#8). So a large one is asked for without an
+    // alignment but longer by it, and begins at the first multiple.
+    let layout = if size >= 1 << 20 {
+        Layout::from_size_align(size.checked_add(align)?, 16)
+    } else {
+        Layout::from_size_align(size.max(1), align.max(16))
+    }
+    .ok()?;
     let mut heap = lock(&HEAP);
-    let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
-    // SAFETY: non-zero size.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    if ptr.is_null() {
-        heap.give_back(apu, apu + layout.size() as u32);
+    let length = u32::try_from(size.max(1)).ok()?;
+    let apu = heap.take(length, align as u32)?;
+    let fresh = size >= 1 << 20 && fresh_pages();
+    let from = if fresh {
+        fresh_block(layout.size())
+    } else {
+        // SAFETY: non-zero size.
+        unsafe { std::alloc::alloc_zeroed(layout) }
+    };
+    if from.is_null() {
+        heap.give_back(apu, apu + length);
         return None;
     }
+    let ptr = from.map_addr(|a| a.next_multiple_of(align));
+    let from = from.addr();
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, from, layout, fresh });
     heap.by_apu.insert(apu, ptr as usize);
     Some((ptr, apu))
 }
@@ -121,10 +141,32 @@ fn heap_free(ptr: *mut u8) {
         return;
     };
     heap.by_apu.remove(&block.apu);
-    heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+    heap.give_back(block.apu, block.apu + block.size.max(1) as u32);
     drop(heap);
+    #[cfg(target_os = "macos")]
+    if block.fresh {
+        // SAFETY: `fresh_block` made it with this length.
+        let released = unsafe { baremetal_platform::mem::release_fresh(ptr.with_addr(block.from), block.layout.size()) };
+        if let Err(error) = released {
+            tracing::warn!(%error, "an audio heap block was not given back");
+        }
+        return;
+    }
     // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    unsafe { std::alloc::dealloc(ptr.with_addr(block.from), block.layout) };
+}
+
+fn fresh_pages() -> bool {
+    cfg!(target_os = "macos") && baremetal_core::switch_on!(baremetal_core::switches::FRESH_PAGES)
+}
+
+/// Zeroed pages of their own: a block that malloc had freed before is zeroed by hand, and so touched whole (#8).
+/// Null without memory.
+fn fresh_block(len: usize) -> *mut u8 {
+    #[cfg(target_os = "macos")]
+    return baremetal_platform::mem::fresh(len, baremetal_platform::mem::FreshTag::Audio).unwrap_or(std::ptr::null_mut());
+    #[cfg(not(target_os = "macos"))]
+    unreachable!("fresh_pages is false here: {len}")
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -530,6 +572,9 @@ impl Xma {
             }
         }
         let took = start.elapsed();
+        if active > 0 {
+            crate::sound::XMA.add(took);
+        }
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
@@ -542,6 +587,12 @@ fn pump(context: Context, voice: &mut Voice) {
     if size == 0 {
         return;
     }
+    // Room, and nothing left to read: the title took all of it before we came.
+    let dry = voice.trace.produced > 0
+        && !voice.ended
+        && context.field(1, 31, 1) == 1
+        && context.field(0, 27, 5) % size == context.field(9, 0, 5) % size;
+    crate::sound::XMA_DRY.add(u64::from(dry));
     while context.field(1, 31, 1) == 1 {
         if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
             return;
@@ -711,6 +762,7 @@ fn wake_decoder() {
                 .name("baremetal XMA decoder".into())
                 .spawn(|| {
                     loop {
+                        crate::sound::keep_priority(false);
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz
                             // mono. Polling also sees what a title writes to
@@ -1047,6 +1099,43 @@ mod tests {
         );
         ApuFree(b);
         ApuFree(c);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_large_block_is_zero_and_takes_memory_only_where_it_is_used() {
+        const SIZE: usize = 8 << 20;
+        let _serial = lock(&CONTEXT_TESTS);
+        for align in [0x1000, 0x1_0000, 0x20_0000] {
+            let alloc = || {
+                let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+                assert_eq!(ApuAlloc(&mut ptr, &mut apu, SIZE as u32, align, 1), S_OK);
+                assert!(ptr.addr().is_multiple_of(align as usize) && apu.is_multiple_of(align));
+                assert_eq!(ApuMapVirtualAddress(ptr), apu);
+                ptr
+            };
+            let used = alloc();
+            // SAFETY: a live block of this size.
+            unsafe { used.write_bytes(0xff, SIZE) };
+            ApuFree(used);
+            // The best of four: a block that was used and freed before is zeroed by hand.
+            let blocks = [(); 4].map(|_| {
+                let ptr = alloc();
+                let mut pages = vec![0u8; SIZE / 0x4000];
+                // SAFETY: the block's own pages, and a byte for each.
+                assert_eq!(unsafe { libc::mincore(ptr, SIZE, pages.as_mut_ptr().cast()) }, 0);
+                (ptr, pages.iter().filter(|p| **p & 1 != 0).count())
+            });
+            let held = blocks.iter().map(|b| b.1).min().expect("four blocks");
+            assert!(held <= 1, "{held} of {} pages, alignment {align:#x}", SIZE / 0x4000);
+            for (ptr, _) in blocks {
+                // SAFETY: a live block of this size, which only this test knows.
+                let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), SIZE) };
+                assert!(bytes.iter().all(|&b| b == 0));
+                ApuFree(ptr);
+                assert_eq!(ApuMapVirtualAddress(ptr), 0);
+            }
+        }
     }
 
     /// Two packets of three silent mono frames each: a fixed one-subframe
@@ -1642,7 +1731,9 @@ mod tests {
                 Block {
                     size: BLOCK_BYTES,
                     apu: low_apu,
+                    from: host_addr,
                     layout: Layout::from_size_align(BLOCK_BYTES, 16).unwrap(),
+                    fresh: false,
                 },
             );
             heap.by_apu.insert(low_apu, host_addr);

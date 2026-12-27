@@ -1,4 +1,4 @@
-//! `BAREMETAL_DUMP_PRESENTS=<dir>,<frame>[,<frame>...]`: the picture each listed present shows,
+//! `BAREMETAL_DUMP_PRESENTS=<dir>[,real],<frame>[,<frame>...]`: the picture each listed present shows,
 //! saved as `<dir>/present_<frame>.ppm` (#59). Frames count presents from 1, as the `present=`
 //! field of the `frame targets` and `targets dumped of this frame` log lines does, so a dump can
 //! be asked for by frame number instead of by seconds (`BAREMETAL_DUMP_TARGETS`).
@@ -8,7 +8,14 @@
 //! so the image is the finished frame. It is read at the next present, before the title's work
 //! after that one can draw over it: by then the GPU has mostly finished (waiting for it at the
 //! present itself made each listed frame 17 ms longer), so a run's last present is not saved. Only
-//! the first plane of a present is saved (the title's own picture, not an overlay plane).
+//! the first plane of a present is saved (the title's own picture, not an overlay plane); with
+//! `BAREMETAL_INTERFACE_PLANE` the second one, the title's interface, lies over it as in the window.
+//!
+//! With `BAREMETAL_PRESENT_INTERPOLATION=check` or `on`, two neighbours in the list also save the
+//! picture generated between them: `<n - 1>,<n>` writes `generated_<n>.interp.ppm` and beside it
+//! the real pictures it was made from, `.interp-prev.ppm` and `.interp-next.ppm`. Frames there are
+//! the ones the interpolation was given, counted from 1; one it could not make is not saved. In
+//! `scene` that is seven files, 40 MB at 1080p, a frame: `real` after the folder leaves them out.
 //!
 //! Off, it costs one read of a value made once per run; the switch is read once.
 
@@ -25,10 +32,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[derive(Debug, PartialEq, Eq)]
 struct Asked {
     dir: String,
+    /// Only the pictures the title made, not those generated between them.
+    real: bool,
     frames: BTreeSet<u64>,
 }
 
-/// `<dir>,<frame>[,<frame>...]`; an error, with the reason, for no folder or no frame. A part that
+/// `<dir>[,real],<frame>[,<frame>...]`; an error, with the reason, for no folder or no frame. A part that
 /// is not a frame number (1 or more) makes the whole value invalid: a typo must not silently
 /// dump nothing.
 fn parse(value: &str) -> Result<Asked, String> {
@@ -38,8 +47,10 @@ fn parse(value: &str) -> Result<Asked, String> {
         .filter(|d| !d.is_empty())
         .ok_or("no folder")?
         .to_owned();
+    let mut parts = parts.filter(|p| !p.is_empty()).peekable();
+    let real = parts.next_if_eq(&"real").is_some();
     let mut frames = BTreeSet::new();
-    for p in parts.filter(|p| !p.is_empty()) {
+    for p in parts {
         match p.parse::<u64>() {
             Ok(n) if n > 0 => frames.insert(n),
             _ => return Err(format!("`{p}` is not a frame number (1 or more)")),
@@ -48,7 +59,7 @@ fn parse(value: &str) -> Result<Asked, String> {
     if frames.is_empty() {
         return Err("no frame number".into());
     }
-    Ok(Asked { dir, frames })
+    Ok(Asked { dir, real, frames })
 }
 
 /// The switch, read once.
@@ -57,19 +68,33 @@ fn asked() -> Option<&'static Asked> {
     ASKED
         .get_or_init(|| {
             let v = baremetal_core::switches::DUMP_PRESENTS.var().ok()?;
-            parse(&v)
+            let asked = parse(&v)
                 .map_err(|e| tracing::warn!(value = v, "BAREMETAL_DUMP_PRESENTS ignored: {e}"))
-                .ok()
+                .ok()?;
+            if !asked.real {
+                let second = second_neighbours(&asked.frames);
+                baremetal_metal::present::dump_generated_before(asked.dir.as_str().into(), second);
+            }
+            Some(asked)
         })
         .as_ref()
+}
+
+/// The listed frames whose predecessor is listed too.
+fn second_neighbours(frames: &BTreeSet<u64>) -> BTreeSet<u64> {
+    frames.iter().copied().filter(|n| frames.contains(&(n - 1))).collect()
 }
 
 /// Presents seen so far (only counted while the switch is on): the frame number of the present
 /// being run. One `Job::Present` runs per title present, in order, so this follows `PRESENTS`.
 static SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// A listed present's picture, not read yet: its number, width, height, format and texture.
-type Pending = (u64, usize, usize, Format, Rc<Texture>);
+/// The interface over a picture, if the title has it on a plane of its own, or why the file is without it.
+type Interface = Option<Result<Rc<Texture>, &'static str>>;
+
+/// A listed present's picture, not read yet: its number, width, height, format and texture, and the
+/// interface over it.
+type Pending = (u64, usize, usize, Format, Rc<Texture>, Interface);
 
 thread_local! {
     static PENDING: Cell<Option<Pending>> = const { Cell::new(None) };
@@ -90,12 +115,24 @@ fn supported_format(format: Format) -> bool {
     )
 }
 
+/// Why an interface in `format` (`None`: it has no texture) stays out of the file.
+fn left_out(on: bool, format: Option<Format>) -> Option<&'static str> {
+    match format {
+        _ if !on => Some("BAREMETAL_INTERFACE_PLANE is off"),
+        None => Some("texture not found"),
+        Some(Format::Rgb10a2Unorm) => Some("ten bits a colour leave no alpha to speak of"),
+        Some(format) if !supported_format(format) => Some("unsupported format"),
+        Some(_) => None,
+    }
+}
+
 enum Prepared {
     Dump {
         w: usize,
         h: usize,
         format: Format,
         tex: Rc<Texture>,
+        over: Interface,
     },
     NotFound,
     UnsupportedFormat {
@@ -157,16 +194,21 @@ pub(crate) fn presented(queue: usize, keys: &[usize]) {
                 format,
             };
         }
+        let over = keys.get(1).map(|&key| {
+            let over = t.texture_of(key);
+            let on = baremetal_core::switches::INTERFACE_PLANE.on();
+            left_out(on, over.as_ref().map(|o| o.format())).map_or_else(|| over.ok_or("texture not found"), Err)
+        });
         if let Err(e) = t.signal_internal(queue, frame) {
             return Prepared::SignalFailed(e);
         }
-        Prepared::Dump { w, h, format, tex }
+        Prepared::Dump { w, h, format, tex, over }
     }) else {
         return;
     };
     match prepared {
-        Prepared::Dump { w, h, format, tex } => {
-            PENDING.set(Some((frame, w, h, format, tex)));
+        Prepared::Dump { w, h, format, tex, over } => {
+            PENDING.set(Some((frame, w, h, format, tex, over)));
         }
         Prepared::NotFound => {
             tracing::info!(
@@ -211,7 +253,7 @@ pub(crate) fn presented(queue: usize, keys: &[usize]) {
     }
 }
 
-fn save(dir: &str, (frame, w, h, format, tex): Pending) {
+fn save(dir: &str, (frame, w, h, format, tex, over): Pending) {
     let start = std::time::Instant::now();
     let finished = loop {
         // The lock is let go between polls: other threads keep the held queues moving.
@@ -224,18 +266,32 @@ fn save(dir: &str, (frame, w, h, format, tex): Pending) {
         }
     };
     let waited_ms = start.elapsed().as_millis() as u64;
-    let Some(raw) = with_title(|t| {
-        let mut raw = vec![0u8; w * h * 4];
-        t.host
-            .backend
-            .read_texture(&tex, 0, 0, &mut raw, w * 4, w * h * 4);
+    let Some((raw, top)) = with_title(|t| {
+        let read = |tex: &Texture| {
+            let (w, h) = tex.dimensions();
+            let mut raw = vec![0u8; w * h * 4];
+            t.host.backend.read_texture(tex, 0, 0, &mut raw, w * 4, w * h * 4);
+            raw
+        };
+        let top = over.as_ref().map(|o| o.as_ref().map(|o| (read(o), o.dimensions(), o.format())).map_err(|why| *why));
+        let all = (read(&tex), top);
         // Drop `Rc<Texture>` under `TITLE`, matching every other clone/drop of host `Rc`s.
-        drop(tex);
-        raw
+        drop((tex, over));
+        all
     }) else {
         return;
     };
-    let px = ppm(w, h, format, &raw);
+    let mut px = ppm(w, h, format, &raw);
+    let interface = match top {
+        None => "in the picture".to_owned(),
+        Some(Err(why)) => format!("left out: {why}"),
+        Some(Ok((top, size, format))) => {
+            let head = px.len() - w * h * 3;
+            lay_over(&mut px[head..], (w, h), &top, size, format);
+            let drawn = top.as_chunks::<4>().0.iter().filter(|t| **t != [0; 4]).count();
+            format!("{format:?} {}x{}, {drawn} texels drawn", size.0, size.1)
+        }
+    };
     let name = format!("present_{frame}.ppm");
     if write(dir, &name, &px) {
         tracing::info!(
@@ -246,6 +302,7 @@ fn save(dir: &str, (frame, w, h, format, tex): Pending) {
             format = ?format,
             finished,
             waited_ms,
+            interface,
             "presented frame dumped"
         );
     }
@@ -267,6 +324,37 @@ fn ppm(w: usize, h: usize, format: Format, raw: &[u8]) -> Vec<u8> {
         });
     }
     out
+}
+
+/// `top` (`tw` by `th` texels of four bytes in `format`, their colours multiplied by their alpha)
+/// over the `w` by `h` pixels `px`: each pixel is under the mean of the texels on it.
+fn lay_over(px: &mut [u8], (w, h): (usize, usize), top: &[u8], (tw, th): (usize, usize), format: Format) {
+    let bgra = matches!(format, Format::Bgra8Unorm | Format::Bgra8UnormSrgb);
+    let on = |i: usize, texels: usize, pixels: usize| {
+        let first = i * texels / pixels;
+        first..((i + 1) * texels / pixels).max(first + 1)
+    };
+    for (y, row) in px.chunks_exact_mut(w * 3).enumerate() {
+        for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let columns = on(x, tw, w);
+            let (mut sum, mut full) = ([0u32; 4], 0);
+            for line in on(y, th, h) {
+                for t in top[(line * tw + columns.start) * 4..(line * tw + columns.end) * 4].as_chunks::<4>().0 {
+                    sum.iter_mut().zip(t).for_each(|(s, c)| *s += u32::from(*c));
+                    full += 255;
+                }
+            }
+            if sum == [0; 4] {
+                continue;
+            }
+            if bgra {
+                sum.swap(0, 2);
+            }
+            for (p, s) in pixel.iter_mut().zip(sum) {
+                *p = ((s * 255 + u32::from(*p) * (full - sum[3])) / full).min(255) as u8;
+            }
+        }
+    }
 }
 
 /// Writes `bytes` to `dir/name`, making the folder first. The first failure is logged, later
@@ -294,8 +382,22 @@ mod tests {
     #[test]
     fn a_value_names_a_folder_and_frames() {
         let a = parse("/tmp/x, 300,120,,120").unwrap();
-        assert_eq!(a.dir, "/tmp/x");
+        assert_eq!((a.dir.as_str(), a.real), ("/tmp/x", false));
         assert_eq!(a.frames.into_iter().collect::<Vec<_>>(), [120, 300]);
+    }
+
+    #[test]
+    fn real_after_the_folder_asks_for_no_generated_pictures() {
+        let a = parse("/tmp/x, real,6000,6001").unwrap();
+        assert_eq!(a, Asked { dir: "/tmp/x".into(), real: true, frames: [6000, 6001].into() });
+        assert!(parse("/tmp/x,real").is_err(), "no frame");
+        assert!(parse("/tmp/x,6000,real").is_err(), "not after the folder");
+    }
+
+    #[test]
+    fn neighbours_ask_for_the_picture_generated_between_them() {
+        let frames = [1, 5, 10, 99, 100, 101].into();
+        assert_eq!(second_neighbours(&frames), [100, 101].into());
     }
 
     #[test]
@@ -307,6 +409,28 @@ mod tests {
         assert!(parse("/tmp/x,0").is_err());
         assert!(parse("/tmp/x,12;13").is_err());
         assert!(parse("/tmp/x,12s").is_err());
+    }
+
+    #[test]
+    fn an_interface_left_out_of_the_file_says_why() {
+        assert_eq!(left_out(true, Some(Format::Rgba8Unorm)), None);
+        assert_eq!(left_out(true, None), Some("texture not found"));
+        for (on, format) in [(false, Format::Rgba8Unorm), (true, Format::Rgb10a2Unorm), (true, Format::R32Float)] {
+            assert!(left_out(on, Some(format)).is_some(), "{on} {format:?}");
+        }
+    }
+
+    #[test]
+    fn the_interface_lies_over_the_picture_by_the_mean_of_its_texels() {
+        let half_red = [128, 0, 0, 128];
+        let mut px = [100, 50, 0, 7, 8, 9];
+        // Two pixels with 2 by 2 texels each: half covered by half transparent red, and nothing.
+        let row = [half_red, [0; 4], [0; 4], [0; 4]].concat();
+        lay_over(&mut px, (2, 1), &row.repeat(2), (4, 2), Format::Rgba8Unorm);
+        assert_eq!(px, [138, 37, 0, 7, 8, 9]);
+        // Three texels on two pixels, in the other order of colours.
+        lay_over(&mut px, (2, 1), &[0, 0, 0, 0, 1, 2, 3, 255, 1, 2, 3, 255], (3, 1), Format::Bgra8Unorm);
+        assert_eq!(px, [138, 37, 0, 3, 2, 1]);
     }
 
     #[test]

@@ -26,8 +26,12 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// The entry point these programs share, as their containers name it.
-const ENTRY: &[u8] = b"CS_RaytracingResolve";
+/// A name the title gave its programs: its length and the start of its BLAKE3, as none of the title's strings may
+/// stand here (docs/asset-policy.md).
+pub(super) type Name<'a> = (usize, &'a str);
+
+/// The entry point these programs share.
+pub(super) const ENTRY: Name = (20, "c0bdda9d3953ed26");
 
 /// Set once a ray structure was built: a ray may hit something from then on.
 static BUILT: AtomicBool = AtomicBool::new(false);
@@ -40,7 +44,16 @@ static ASKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 pub(crate) fn shades_hits(bytes: &[u8]) -> bool {
     use baremetal_shader::{Container, FourCC};
     let Ok(container) = Container::parse(bytes) else { return false };
-    container.part(FourCC::PSV0).is_some_and(|part| part.data.windows(ENTRY.len()).any(|w| w == ENTRY))
+    container.part(FourCC::PSV0).is_some_and(|part| named(part.data, ENTRY))
+}
+
+/// Whether `bytes`, a container or a part of one, hold a program of this name or one that begins with it: a 0 byte
+/// stands before each. A test has none of the title's names, so there the hash itself counts as one.
+pub(super) fn named(bytes: &[u8], (len, hash): Name) -> bool {
+    bytes.split(|b| *b == 0).any(|text| {
+        text.get(..len).is_some_and(|name| blake3::hash(name).to_hex()[..16] == *hash)
+            || cfg!(test) && text.ends_with(hash.as_bytes())
+    })
 }
 
 fn mode() -> PrepMode {

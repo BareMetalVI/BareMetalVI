@@ -7,23 +7,22 @@ switches below are off by default and no game run has judged them yet.
 
 ## What the title does (run logs, `BAREMETAL_TRACE_TARGETS` pipeline binds and copy kinds)
 
-Shader names from the title's effect list; frame numbers from runs O1 and an earlier
+Programs by the hash of their container; frame numbers from runs O1 and an earlier
 native-merge run (the same order in both).
 
-1. Skin: `ped_standard_skin_tattoo_bake` (`MSNC_VS_BakeDecorations` mesh shader +
-   `PS_BakeDecorations_0000`) at frame ~1250, then the compute passes `CS_DecorationCopy`,
-   `CS_DecorationDilate`, then `texturecompression` `CS_CompressBC3Mip0`, then
+1. Skin: the tattoo bake (a mesh and a pixel shader) at frame ~1250, then the compute passes
+   `dc33a831d92addd1` and `6c4160eab4a573bb`, then the texture compression `95988cc1e16f1d89`, then
    `CopyTextureRegion` RGBA32_UINT -> BC3 sRGB (the first of its kind, the same second).
-2. `decoration_blend` (`PS_DecorationBlend_0000`, `_0011`) at frame ~1466-1475, then
-   `CS_CompressBC1Mip0`, then `CopyTextureRegion` RG32_UINT -> BC1.
-3. At the cutscene's start (frame ~1657, about +95 s): `PS_DecorationBlend_1010`, then
-   `CS_CompressBC7Mip0`, then `CopyTextureRegion` RGBA32_UINT -> BC7 sRGB; then RGBA32_UINT -> BC3
-   and more `PS_DecorationBlend_0010` / `_1000` draws.
+2. The decoration bake (pixel shader `d126bcae5d5d8d26` and a variant) at frame ~1466-1475, then
+   `4e296b1885c37b29`, then `CopyTextureRegion` RG32_UINT -> BC1.
+3. At the cutscene's start (frame ~1657, about +95 s): the same bake's `280967ad158cee0b`, then
+   `ba2ea928faffd2b0`, then `CopyTextureRegion` RGBA32_UINT -> BC7 sRGB; then RGBA32_UINT -> BC3
+   and more draws of the bake (`0d1575a396dfe513` and a variant).
 
 So characters' skin and clothes are composed on the GPU at run time (decals, tattoos, garment
 variants drawn into a target), compressed by a compute pass that writes one RGBA32_UINT /
 RG32_UINT texel per block, and copied into a block-compressed texture object. The compressors
-are the `Mip0` variants: the copies write level 0.
+are the variants for the top level: the copies write level 0.
 
 ## What our host did with it
 

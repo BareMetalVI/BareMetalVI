@@ -285,7 +285,7 @@ mod tests {
                                 vertex: draw
                                     .vertex_buffers
                                     .iter()
-                                    .map(|&(slot, b, p)| (slot, *b, p as usize))
+                                    .map(|&(slot, b, p, _)| (slot, *b, p as usize))
                                     .collect(),
                                 index: draw.index_buffer.map(|(b, p)| (*b, p as usize)),
                                 indirect: draw.indirect.map(|(b, p)| (*b, p as usize)),

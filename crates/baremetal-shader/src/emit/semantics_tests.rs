@@ -309,7 +309,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         splits: Vec::new(),
         table_entries: lowered.table_entries,
         stage: HwStage::Cs,
-        dxil: lowered.dxil,
+        dxil: lowered.dxil.into(),
         user_data: lowered.user_data,
         samplers: lowered.samplers,
         static_samplers: Vec::new(),
@@ -579,7 +579,7 @@ fn check(probes: &[Probe]) -> Vec<String> {
             }
         };
         if let Ok(val) = validator.as_mut()
-            && let Err(e) = val.validate(&mut shader.dxil.clone())
+            && let Err(e) = val.validate(&mut shader.dxil.to_vec())
         {
             eprintln!("{what}: invalid DXIL: {e}");
             failures.push(format!("{what}: invalid DXIL: {e}"));

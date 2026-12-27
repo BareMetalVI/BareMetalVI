@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_void};
 use std::io;
 use std::os::unix::thread::JoinHandleExt;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 unsafe extern "C" {
@@ -19,6 +19,8 @@ unsafe extern "C" {
     fn getpriority(which: i32, who: u32) -> i32;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+    fn pthread_mach_thread_np(thread: usize) -> u32;
+    fn thread_policy_set(thread: u32, flavor: u32, policy: *const [u32; 4], count: u32) -> i32;
 }
 
 /// `QOS_CLASS_USER_INTERACTIVE` in `<sys/qos.h>`.
@@ -105,6 +107,27 @@ pub fn set_user_interactive() {
     }
 }
 
+/// Makes the calling thread a real-time one, for waits that must end on time. macOS ends the timed
+/// waits of every other thread late, to wake the CPU less often, in the interactive class too: one
+/// of 20 ms by 5 ms on average and up to 10. In a real-time thread it was 0.01 ms (measured on an
+/// M5 Pro, macOS 27.2.1). Only for a thread that works for a moment and waits again.
+pub fn set_real_time() {
+    const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+    let mut timebase = [0; 2];
+    // SAFETY: documented calls for the calling thread only, with a policy of the four words told.
+    let rc = unsafe {
+        mach_timebase_info(&mut timebase);
+        let [numer, denom] = timebase.map(u64::from);
+        let ticks = |us: u64| (us * 1000 * denom / numer) as u32;
+        // No period, half a millisecond of work within five, and others may go in between.
+        let policy = [0, ticks(500), ticks(5000), 1];
+        thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, &policy, 4)
+    };
+    if rc != 0 {
+        eprintln!("baremetal: thread_policy_set returned {rc}: this thread's timed waits end late");
+    }
+}
+
 /// The calling thread's macOS QoS class (`<sys/qos.h>`).
 pub fn current_qos_class() -> u32 {
     current_qos().0
@@ -183,6 +206,11 @@ pub fn self_counts() -> Option<[[u64; 4]; 2]> {
 /// Of `BAREMETAL_TITLE_QOS=fixed`: above the title's threads, below what the system's own
 /// interface needs (macOS gives the interactive class 47 in the app in front).
 const FIXED_PRIORITY: i32 = 45;
+/// By level of `BAREMETAL_SOUND_THREADS`: as any thread, above the submit thread, or just below it.
+const SOUND_PRIORITY: [i32; 3] = [DEFAULT_PRIORITY, FIXED_PRIORITY + 1, FIXED_PRIORITY - 1];
+/// The level that a run has switched to, or [`AS_LAUNCHED`].
+static SOUND_LEVEL: AtomicU8 = AtomicU8::new(AS_LAUNCHED);
+const AS_LAUNCHED: u8 = u8::MAX;
 /// Where macOS starts a thread, and keeps one of any class in an app without a window.
 const DEFAULT_PRIORITY: i32 = 31;
 static FIXED: AtomicBool = AtomicBool::new(true);
@@ -212,8 +240,13 @@ pub fn keep_priority_for(mode: super::TitleQos, on: bool) -> Option<i32> {
     if mode != super::TitleQos::Fixed || ON.replace(on) == on {
         return None;
     }
-    // `SCHED_RR` keeps its priority under load, `SCHED_OTHER` sinks as every other thread does.
-    let (policy, priority) = if on { (2, FIXED_PRIORITY) } else { (1, DEFAULT_PRIORITY) };
+    set_priority(if on { FIXED_PRIORITY } else { DEFAULT_PRIORITY });
+    Some(current_priority())
+}
+
+/// `SCHED_RR` keeps its priority under load, `SCHED_OTHER` (for the default one) sinks as every other thread does.
+fn set_priority(priority: i32) {
+    let policy = if priority == DEFAULT_PRIORITY { 1 } else { 2 };
     // SAFETY: libSystem's documented calls, for this process and the calling thread only.
     unsafe {
         // The kernel takes the niceness off, which the title's threads do not feel: they are in a
@@ -221,7 +254,43 @@ pub fn keep_priority_for(mode: super::TitleQos, on: bool) -> Option<i32> {
         let asked = (priority + getpriority(0, 0)).min(62);
         pthread_setschedparam(pthread_self(), policy, &[asked, 0]);
     }
-    Some(current_priority())
+}
+
+/// Changes the level of `BAREMETAL_SOUND_THREADS` inside a run; `None` is that of the launch.
+pub fn set_sound_level(level: Option<u8>) {
+    SOUND_LEVEL.store(level.unwrap_or(AS_LAUNCHED), Ordering::Relaxed);
+}
+
+/// The level of `BAREMETAL_SOUND_THREADS` now, in a run started with `launch`: 0 to 2.
+pub fn sound_level(launch: u8) -> u8 {
+    let level = SOUND_LEVEL.load(Ordering::Relaxed);
+    (if level == AS_LAUNCHED { launch } else { level }).min(2)
+}
+
+/// Keeps the calling thread where `level` wants a sound thread, or the sound `clock`, which is a real-time thread in
+/// every level but 0. For each round of its work, as a run can switch. After a move: the priority asked for (`None`:
+/// real time) and the kernel's.
+pub fn keep_sound_priority(level: u8, clock: bool) -> Option<(Option<i32>, i32)> {
+    thread_local! {
+        static AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    let level = if clock { level.min(1) } else { level };
+    if AT.replace(level) == level {
+        return None;
+    }
+    let asked = (!clock || level == 0).then_some(SOUND_PRIORITY[usize::from(level)]);
+    match asked {
+        Some(priority) => {
+            if clock {
+                // Only this ends real time: pthread_setschedparam returns 0 and leaves it. `THREAD_STANDARD_POLICY`, of no words.
+                // SAFETY: a documented call for the calling thread only.
+                unsafe { thread_policy_set(pthread_mach_thread_np(pthread_self()), 1, &[0; 4], 0) };
+            }
+            set_priority(priority);
+        }
+        None => set_real_time(),
+    }
+    Some((asked, current_priority()))
 }
 
 /// Applies `mode` to a frame-driving thread (`title-main` or the presenting thread).
@@ -285,6 +354,48 @@ pub fn promote_submit_thread() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The middle one of 15 waits, as another real-time thread may hold one up.
+    #[test]
+    fn a_real_time_threads_waits_end_on_time() {
+        let late = std::thread::spawn(|| {
+            set_real_time();
+            let (_open, never) = std::sync::mpsc::channel::<()>();
+            let wait = Duration::from_millis(20);
+            let mut late = [(); 15].map(|()| {
+                let start = std::time::Instant::now();
+                never.recv_timeout(wait).unwrap_err();
+                start.elapsed() - wait
+            });
+            late.sort();
+            late[7]
+        })
+        .join()
+        .unwrap();
+        assert!(late < Duration::from_millis(1), "{late:?} late");
+    }
+
+    #[test]
+    fn a_sound_thread_goes_to_each_level_and_back() {
+        let moves = |clock| std::thread::spawn(move || [1, 1, 2, 0, 2, 1, 0].map(|level| keep_sound_priority(level, clock))).join().unwrap();
+        // Niceness (the build gate's) can take a few off: the kernel stops at 63.
+        let near = |got: i32, asked: i32| (asked - 4..=asked).contains(&got);
+        let threads = moves(false);
+        // A process held at utility or below (taskpolicy -c) gets 20 at most, whatever it asks for.
+        if threads[0].is_some_and(|(_, got)| got <= 20) {
+            eprintln!("the whole process is held down: no level to look at");
+            return;
+        }
+        for (got, asked) in threads.iter().zip([Some(46), None, Some(44), Some(31), Some(44), Some(46), Some(31)]) {
+            assert_eq!(got.and_then(|(asked, _)| asked), asked, "{threads:?}");
+            assert!(got.is_none_or(|(asked, got)| near(got, asked.unwrap())), "{threads:?}");
+        }
+        let clock = moves(true);
+        for (got, real_time) in clock.iter().zip([Some(true), None, None, Some(false), Some(true), None, Some(false)]) {
+            assert_eq!(got.map(|(asked, got)| asked.is_none() && got > 63), real_time, "{clock:?}");
+            assert!(got.is_none_or(|(asked, got)| asked.is_none_or(|asked| near(got, asked))), "{clock:?}");
+        }
+    }
 
     #[test]
     fn self_counts_grow_with_the_work_of_the_thread_that_asks() {

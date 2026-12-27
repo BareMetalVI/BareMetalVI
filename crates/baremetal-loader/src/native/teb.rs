@@ -24,12 +24,6 @@ pub const OFF_PEB: usize = 0x60;
 pub const OFF_LAST_ERROR: usize = 0x68;
 pub const OFF_TLS_SLOTS: usize = 0x1480;
 pub const TLS_SLOT_COUNT: usize = 64;
-/// Ours, in the part of the block Windows leaves unused: the emergency exception-dispatch
-/// stack `[OFF_EMERGENCY_LIMIT, OFF_EMERGENCY_BASE)` used when a title fault occurs with
-/// `rsp` outside `[OFF_STACK_LIMIT, OFF_STACK_BASE)`.
-pub const OFF_EMERGENCY_BASE: usize = 0x1F30;
-pub const OFF_EMERGENCY_LIMIT: usize = 0x1F38;
-const EMERGENCY_STACK_SIZE: usize = 256 << 10;
 /// Modules with static TLS one thread can hold (the array's length).
 pub const MAX_TLS_MODULES: usize = 64;
 const PEB_SIZE: usize = 0x800;
@@ -114,10 +108,12 @@ pub fn set_image_base(base: usize) {
 
 struct ThreadTeb {
     teb: *mut u8,
-    emergency_stack: *mut u8,
     tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]>,
-    /// Initial TLS blocks and, on the lifted path, the guest stack.
+    /// Initial TLS blocks and, on the lifted path, the guest stack unless `_fresh_stack` is it.
     blocks: Vec<(*mut u8, Layout)>,
+    /// With `BAREMETAL_FRESH_PAGES` the guest stack, only held to be freed with the rest.
+    #[cfg(target_os = "macos")]
+    _fresh_stack: Option<FreshStack>,
 }
 
 impl ThreadTeb {
@@ -127,11 +123,6 @@ impl ThreadTeb {
         // SAFETY: a non-zero layout.
         let teb = unsafe { alloc_zeroed(layout) };
         assert!(!teb.is_null(), "out of memory for a TEB");
-        let emerg_layout =
-            Layout::from_size_align(EMERGENCY_STACK_SIZE, 0x1000).expect("emergency stack layout");
-        // SAFETY: a non-zero layout.
-        let emergency_stack = unsafe { alloc_zeroed(emerg_layout) };
-        assert!(!emergency_stack.is_null(), "out of memory for an SEH emergency stack");
         let tls_array: Box<[AtomicUsize; MAX_TLS_MODULES]> =
             Box::new(std::array::from_fn(|_| AtomicUsize::new(0)));
         let mut blocks = Vec::new();
@@ -141,7 +132,13 @@ impl ThreadTeb {
             tls_array[i].store(block as usize, Ordering::Relaxed);
             blocks.push((block, layout));
         }
-        let (top, size) = alloc_guest_stack(&mut blocks);
+        #[cfg(target_os = "macos")]
+        let fresh_stack = baremetal_core::switch_on!(baremetal_core::switches::FRESH_PAGES).then(FreshStack::new);
+        #[cfg(target_os = "macos")]
+        let fresh_top = fresh_stack.as_ref().map(|s| (s.0 as usize + GUEST_STACK, GUEST_STACK));
+        #[cfg(not(target_os = "macos"))]
+        let fresh_top = None;
+        let (top, size) = fresh_top.unwrap_or_else(|| alloc_guest_stack(&mut blocks));
         let put = |off: usize, v: usize| {
             // SAFETY: inside the TEB block.
             unsafe { teb.add(off).cast::<usize>().write(v) }
@@ -156,8 +153,6 @@ impl ThreadTeb {
         );
         put(OFF_TLS_ARRAY, tls_array.as_ptr() as usize);
         put(OFF_PEB, peb());
-        put(OFF_EMERGENCY_BASE, emergency_stack as usize + EMERGENCY_STACK_SIZE);
-        put(OFF_EMERGENCY_LIMIT, emergency_stack as usize);
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(LiveThread {
@@ -168,9 +163,10 @@ impl ThreadTeb {
         drop(modules);
         ThreadTeb {
             teb,
-            emergency_stack,
             tls_array,
             blocks,
+            #[cfg(target_os = "macos")]
+            _fresh_stack: fresh_stack,
         }
     }
 }
@@ -199,10 +195,6 @@ impl Drop for ThreadTeb {
             // SAFETY: allocated in `new` with this layout.
             unsafe { dealloc(block, layout) };
         }
-        let emerg_layout =
-            Layout::from_size_align(EMERGENCY_STACK_SIZE, 0x1000).expect("emergency stack layout");
-        // SAFETY: allocated in `new` with `emerg_layout`.
-        unsafe { dealloc(self.emergency_stack, emerg_layout) };
         let layout = Layout::from_size_align(TEB_SIZE, 0x1000).expect("layout");
         // SAFETY: allocated in `new`.
         unsafe { dealloc(self.teb, layout) };
@@ -257,13 +249,40 @@ pub fn tls_slots() -> *mut usize {
     unsafe { current().add(OFF_TLS_SLOTS).cast() }
 }
 
+const GUEST_STACK: usize = 16 << 20;
+
+/// A guest stack in pages of its own (`BAREMETAL_FRESH_PAGES`): malloc hands the stack of a thread that has ended to
+/// the next one and zeroes all of it by hand, 16 MB written for the few pages a thread uses (#8).
+#[cfg(target_os = "macos")]
+struct FreshStack(*mut u8);
+
+#[cfg(target_os = "macos")]
+impl FreshStack {
+    fn new() -> Self {
+        use baremetal_platform::mem::{FreshTag, fresh};
+        Self(fresh(GUEST_STACK, FreshTag::Stack).expect("out of memory for a guest stack"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FreshStack {
+    fn drop(&mut self) {
+        // SAFETY: `new` made it; ThreadTeb::drop has taken the thread from LIVE.
+        let released = unsafe { baremetal_platform::mem::release_fresh(self.0, GUEST_STACK) };
+        if let Err(error) = released {
+            tracing::warn!(%error, "a guest stack was not given back");
+        }
+    }
+}
+
 /// Lifted code uses a separate stack, owned by the thread along with its TEB.
 fn alloc_guest_stack(blocks: &mut Vec<(*mut u8, Layout)>) -> (usize, usize) {
-    const GUEST_STACK: usize = 16 << 20;
-    let layout = Layout::from_size_align(GUEST_STACK, 0x4000).expect("layout");
+    // Over the allocator's own alignment Rust zeroes the pages itself, and so touches all of them.
+    let layout = Layout::from_size_align(GUEST_STACK, 16).expect("layout");
     // SAFETY: a nonzero layout. ThreadTeb::drop frees it after removing the thread from LIVE.
     let lo = unsafe { alloc_zeroed(layout) };
     assert!(!lo.is_null(), "out of memory for a guest stack");
+    assert!(lo.addr().is_multiple_of(0x4000), "a guest stack off its page");
     blocks.push((lo, layout));
     (lo as usize + GUEST_STACK, GUEST_STACK)
 }
@@ -299,6 +318,51 @@ mod tests {
         let bytes = unsafe { std::slice::from_raw_parts(block, 16) };
         assert_eq!(&bytes[..8], &INIT);
         assert_eq!(&bytes[8..16], &[0u8; 8]);
+    }
+
+    #[test]
+    fn a_guest_stack_takes_memory_only_where_it_is_used() {
+        unsafe extern "C" {
+            fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+        }
+        let mut blocks = Vec::new();
+        // The best of four: a block that another test's thread has just freed is zeroed by hand.
+        let held = (0..4).map(|_| {
+            let (top, size) = alloc_guest_stack(&mut blocks);
+            let mut pages = vec![0; size / 0x4000];
+            // SAFETY: the stack's own pages, and a byte for each.
+            assert_eq!(unsafe { mincore((top - size) as *const _, size, pages.as_mut_ptr()) }, 0);
+            // SAFETY: inside the stack, which is zeroed and still allocated.
+            assert_eq!(unsafe { ((top - 8) as *const u64).read() }, 0);
+            pages.iter().filter(|p| **p & 1 != 0).count()
+        });
+        let held = held.min().expect("four stacks");
+        assert!(held <= 1, "{held} of 1024 pages");
+        // SAFETY: allocated with this layout above, and not used again.
+        blocks.into_iter().for_each(|(at, layout)| unsafe { dealloc(at, layout) });
+    }
+
+    /// Also the stack that takes the place of one just freed, which malloc zeroes by hand.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_fresh_stack_holds_only_the_pages_written_every_time() {
+        unsafe extern "C" {
+            fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+        }
+        for _ in 0..8 {
+            let stack = FreshStack::new();
+            // SAFETY: the last 8 bytes of a live stack.
+            let last = unsafe { stack.0.add(GUEST_STACK - 8) }.cast::<u64>();
+            // SAFETY: as above.
+            unsafe {
+                assert_eq!(last.read(), 0);
+                last.write(1);
+            }
+            let mut pages = vec![0; GUEST_STACK / 0x4000];
+            // SAFETY: the stack's own pages, and a byte for each.
+            assert_eq!(unsafe { mincore(stack.0 as *const _, GUEST_STACK, pages.as_mut_ptr()) }, 0);
+            assert_eq!(pages.iter().filter(|p| **p & 1 != 0).count(), 1);
+        }
     }
 
     #[test]

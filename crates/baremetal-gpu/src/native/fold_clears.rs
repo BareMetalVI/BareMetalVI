@@ -249,7 +249,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 is(t)
             }
             // Title memory: a texture with an id has its own.
-            Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(_) => false,
+            Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier(..) => false,
             // They look their textures up when they run.
             #[cfg(target_os = "macos")]
             Cmd::Ambient { .. } | Cmd::Upscale { .. } => true,

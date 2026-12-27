@@ -97,6 +97,12 @@ pub(super) fn eligible(x: &Parts) -> bool {
     ineligible(x).is_none()
 }
 
+/// [`eligible`] of `x` with its lanes kept to the end, as `emit_fast` tries it next.
+pub(super) fn eligible_kept(x: &Parts) -> bool {
+    crate::ir::keep_lanes_to_end(x.p)
+        .is_some_and(|q| eligible(&Parts { p: &q, ..x.clone() }))
+}
+
 /// Why [`eligible`] does not take `x`, for `BAREMETAL_TRACE_CONSOLE_FLOW` (`None`: it does).
 pub(super) fn ineligible(x: &Parts) -> Option<String> {
     let StageIo::Cs(cs) = x.native.io else {

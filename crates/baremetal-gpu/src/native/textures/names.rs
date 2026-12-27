@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use baremetal_backend::resources::PresentBackend;
+use baremetal_metal::frame_time::{Metric, stream_timer};
 use baremetal_metal::metal::Metal;
 
 use super::super::host::DescriptorBackend;
@@ -96,6 +97,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     pub(in crate::native) fn finish_submission_names(&mut self, named: HashSet<usize>) {
+        let _finish = stream_timer(Metric::StreamFinishNames);
         if !named.is_empty() {
             self.let_named_go(named);
         }
@@ -129,12 +131,21 @@ impl Title<Metal> {
             let _frame_names = baremetal_metal::frame_time::Timer::new(
                 baremetal_metal::frame_time::Metric::SyncNamedFrameNames,
             );
-            // `BAREMETAL_COVERED_NAMED` and `BAREMETAL_COVERED_UNDER_WAY`: every submission's names,
-            // also those a frame's first one stands in for below.
+            // `BAREMETAL_COVERED_NAMED`, `BAREMETAL_COVERED_UNDER_WAY` and for a while
+            // `BAREMETAL_TARGETS_LET_GO`: every submission's names, also those a frame's first one
+            // stands in for below.
             let bring_back = super::covered::named_on();
             let under_way = self.budget.frame_names.under_way.mode != Mode::Off;
-            let own = (bring_back || under_way).then(|| {
+            let census = super::copy_census::on();
+            let watched = self.let_go.reads_names();
+            let own = (bring_back || under_way || census || watched).then(|| {
                 let names = super::super::list_local::scan_names_for_lists(self, lists);
+                if watched {
+                    names.iter().for_each(|&key| self.target_named(key));
+                }
+                if census {
+                    super::copy_census::named(names.iter().copied());
+                }
                 if under_way {
                     self.note_names(lists, names.clone());
                 }

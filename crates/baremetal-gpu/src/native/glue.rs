@@ -15,6 +15,7 @@ use super::memory::{PoolObserver, PoolTable};
 use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
 use super::textures::bake::named_offlock::{self, Early, Prepared, Taken};
+use super::textures::switch;
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
@@ -22,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use baremetal_backend::backend::BarrierBefore;
 use baremetal_backend::resources::{HeapKind};
-use baremetal_metal::frame_time::{self, Metric, Timer};
+use baremetal_metal::frame_time::{self, Metric, Timer, lap, laps};
 use baremetal_metal::metal::Metal;
 
 pub type MetalTitle = Title<Metal>;
@@ -108,6 +109,7 @@ impl TitleGuard {
             return;
         }
         let started = frame_time::start();
+        let _laps = laps();
         if let Some(Shared(t, scratch)) = self.as_mut() {
             let _drain = Timer::new(Metric::Drain);
             if let Some(slot) = prepared
@@ -282,17 +284,19 @@ fn enqueue_resource_op(op: ResourceOp) {
     RESOURCE_HANDOFF_ANY.store(true, Ordering::Release);
 }
 
-fn drain_resource_handoff(t: &mut MetalTitle, buf: &mut Vec<ResourceOp>) {
+/// Returns how many textures the title had made.
+fn drain_resource_handoff(t: &mut MetalTitle, buf: &mut Vec<ResourceOp>) -> u64 {
     buf.clear();
     {
         let mut q = RESOURCE_HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
         if q.is_empty() {
             RESOURCE_HANDOFF_ANY.store(false, Ordering::Release);
-            return;
+            return 0;
         }
         std::mem::swap(&mut *q, buf);
         RESOURCE_HANDOFF_ANY.store(false, Ordering::Release);
     }
+    let mut textures = 0;
     for op in buf.drain(..) {
         match op {
             ResourceOp::BufferCreated { key, addr, len, own } => {
@@ -304,6 +308,7 @@ fn drain_resource_handoff(t: &mut MetalTitle, buf: &mut Vec<ResourceOp>) {
             }
             ResourceOp::TextureCreated { key, info } => {
                 t.texture_created(key, *info);
+                textures += 1;
             }
             ResourceOp::CreatedGpuOwned { key } => {
                 t.gpu_owned_by_barrier(key);
@@ -326,6 +331,18 @@ fn drain_resource_handoff(t: &mut MetalTitle, buf: &mut Vec<ResourceOp>) {
                 t.cpu_wrote_texture(key, unmapped);
             }
         }
+    }
+    textures
+}
+
+/// Counts a view of texture object `r` applied while the object's creation still waits in
+/// [`RESOURCE_HANDOFF`]: a view makes its texture when it is applied, so this one stays unmade until
+/// something else names it.
+fn count_view_ahead(t: &MetalTitle, r: usize) {
+    if RESOURCE_HANDOFF_ANY.load(Ordering::Acquire) && !t.host.knows(r) {
+        let waiting = RESOURCE_HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
+        let ahead = waiting.iter().any(|op| matches!(op, ResourceOp::TextureCreated { key, .. } if *key == r));
+        frame_time::count(Metric::ViewsAhead, ahead.into());
     }
 }
 
@@ -710,7 +727,9 @@ fn prepare_deferred_offlock() -> PreparedDrain {
             scratch.recycled = ops;
             None
         } else {
+            let _laps = laps();
             let (total_ops, skipped) = scratch.coalesce.prepare(&mut ops);
+            lap(Metric::PlacedOfflock);
             Some(PreparedBatch { ops, total_ops, skipped })
         }
     } else {
@@ -776,6 +795,7 @@ fn apply_realize_fast(
         crate::descriptor::CreatedRealize::Nothing => {}
         crate::descriptor::CreatedRealize::Object(r) => {
             if !t.has_pending_texture(r) {
+                count_view_ahead(t, r);
                 return;
             }
             let _realize = Timer::new(Metric::Realize);
@@ -826,6 +846,7 @@ fn apply_realize_fast(
                 && let Some((pool, _)) = t.host.memory().resolve(address, 1)
             {
                 let _realize = Timer::new(Metric::Realize);
+                lap(Metric::PlacedRecord);
                 t.texture_placed(address, key, pool.id, size);
                 scratch.sync_epoch(t);
                 if t.host.knows(key) {
@@ -839,6 +860,7 @@ fn apply_realize_fast(
             {
                 let size = super::textures::covered::covers(&info, first);
                 let _realize = Timer::new(Metric::Realize);
+                lap(Metric::PlacedRecord);
                 if unseen {
                     t.placed_unseen(address, key, pool.id, info, first);
                 } else {
@@ -885,15 +907,21 @@ fn apply_prepared_deferred(
         *cache = Some((heap.start, end, step, heap.clone(), readable));
         Some((heap, index, readable))
     };
+    let mut placements = 0;
     for op in prepared.drain(..) {
         match op {
             PreparedDeferredOp::Created { handle, record, realize, placed_key, mirror, unseen } => {
+                let placed = matches!(realize, crate::descriptor::CreatedRealize::Placed(..));
+                placements += u64::from(placed);
                 apply_realize_fast(t, scratch, realize, placed_key, true, unseen);
+                lap(if placed { Metric::PlacedRecord } else { Metric::PlacedOther });
                 if mirror
                     && let Some((heap, index, readable)) = resolve_slot(&t.host, &mut cached_heap, handle)
+                    && !t.hold_entry(placed_key, handle)
                 {
                     scratch.to_mirror.push((heap, index, handle, readable, record));
                 }
+                lap(if placed { Metric::PlacedEntry } else { Metric::PlacedOther });
             }
             PreparedDeferredOp::Copied { handle, record, realize, placed_key, in_heap } => {
                 let resolved = if in_heap {
@@ -911,19 +939,25 @@ fn apply_prepared_deferred(
                         super::host::record_at(handle)
                     };
                     if !super::host::same_record(&cur, &record) {
+                        lap(Metric::PlacedOther);
                         continue;
                     }
                 }
                 apply_realize_fast(t, scratch, realize, placed_key, false, false);
-                if let Some((heap, index, readable)) = resolved {
+                if let Some((heap, index, readable)) = resolved
+                    && !t.hold_entry(placed_key, handle)
+                {
                     scratch.to_mirror.push((heap, index, handle, readable, record));
                 }
+                lap(Metric::PlacedOther);
             }
         }
     }
     for (handle, e) in t.host.mirror_expected_batch(&scratch.to_mirror) {
         not_mirrored(handle, &e);
     }
+    lap(Metric::PlacedEntry);
+    frame_time::count(Metric::PlacedOps, placements);
     scratch.to_mirror.clear();
     super::fast_trace::drain_deferred(total_ops, skipped);
 }
@@ -933,6 +967,12 @@ fn drain_deferred_in(t: &mut MetalTitle, scratch: &mut TitleDeferScratch) {
     if scratch.coalesce.queued.is_empty() {
         return;
     }
+    // `lock` took the new resources before the title queued these views: a texture made since is in the
+    // other queue. Its view would find none and leave it unmade (letters were missing in a whole menu).
+    if RESOURCE_HANDOFF_ANY.load(Ordering::Acquire) && switch::on(switch::CREATIONS_FIRST) {
+        let textures = drain_resource_handoff(t, &mut scratch.resource_buf);
+        frame_time::count(Metric::CreationsFirst, textures);
+    }
     if !drain_deferred_fast_on() {
         let queued = std::mem::take(&mut scratch.coalesce.queued);
         apply_deferred_slow(t, queued);
@@ -940,6 +980,7 @@ fn drain_deferred_in(t: &mut MetalTitle, scratch: &mut TitleDeferScratch) {
     }
     let mut prepared = std::mem::take(&mut scratch.tail_prepared);
     let (total_ops, skipped) = scratch.coalesce.prepare(&mut prepared);
+    lap(Metric::PlacedQueue);
     apply_prepared_deferred(t, scratch, &mut prepared, total_ops, skipped);
     scratch.tail_prepared = prepared;
 }
@@ -1621,11 +1662,8 @@ thread_local! {
     static KEPT: std::cell::RefCell<Kept<MetalList>> = std::cell::RefCell::new(Kept(Default::default()));
 }
 
-struct Queued(Job);
-// SAFETY: the `Rc`s and Objective-C objects inside a queued recording are moved by value, never
-// cloned or dropped off `TITLE`: the thread that runs the job builds its segments under `TITLE`
-// and retires the recording (`retire_list`) like a `Reset` list.
-unsafe impl Send for Queued {}
+mod queued;
+use queued::Queued;
 
 thread_local! {
     /// Set on the submit thread, which is not a title thread: it must not run `XMemFree`.
@@ -1816,14 +1854,14 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
             // shortcut: 1024 jobs, a stop for a load that never presents; raise it if a frame has more.
             let wide = lookahead_frame() || super::ab::scheduled() || submit_lead() != 0;
             let capacity = if wide { 1024 } else { SUBMIT_QUEUE };
-            Fifo::spawn("baremetal submit", capacity, |Queued(job)| {
+            Fifo::spawn("baremetal submit", capacity, |job: Queued| {
                 ON_SUBMIT_THREAD.with(|on| on.set(true));
                 baremetal_platform::thread::promote_submit_thread();
                 let _busy = Timer::new(Metric::SubmitBusy);
-                let kind = job.kind();
+                let kind = job.0.kind();
                 // A dead thread would leave its queued fence signals unrun (the title hangs in a
                 // fence wait) and drop recordings off `TITLE`: end the run as a title panic does.
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job))).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())).is_err() {
                     tracing::error!("the submit thread panicked in a {kind} job: aborting");
                     std::process::abort();
                 }
@@ -1841,11 +1879,11 @@ fn enqueue(w: &Fifo<Queued>, job: Job) {
     if submit_lead() != 0 {
         take_place(&PENDING_WORK, &job, || if lead_on() { submit_lead() } else { usize::MAX });
     }
-    let pushed = w.push(Queued(job));
+    let pushed = w.push(Queued::new(job));
     drop((presenter, timer));
     // The thread is gone: run it here.
-    if let Err(Queued(job)) = pushed {
-        run_job(job);
+    if let Err(job) = pushed {
+        run_job(job.0);
     }
 }
 
@@ -1860,7 +1898,7 @@ fn send(job: Job) {
 /// Returns once every job queued so far has run.
 fn flush(w: &Fifo<Queued>) {
     let (tx, rx) = std::sync::mpsc::channel();
-    if w.push(Queued(Job::Flush(tx))).is_ok() {
+    if w.push(Queued::new(Job::Flush(tx))).is_ok() {
         let _ = rx.recv();
     }
 }
@@ -2088,6 +2126,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         let worker = offlock_probes.then(probe_worker).flatten();
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
+        super::textures::bake::list_split::wake_ahead(lists);
         // Coalesce deferred descriptor mirrors and look up view records off `TITLE` before sync.
         let mut prepared_sync = prepare_deferred_offlock();
         let mut jobs = with_title_draining_kind(Metric::HoldSync, &mut prepared_sync, |t| {
@@ -2192,7 +2231,12 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
     let mut prepared_submit = prepare_deferred_offlock();
     handoff.arm();
     with_title_draining_kind(Metric::HoldSubmit, &mut prepared_submit, |t| {
-        let asked = t.show_grown();
+        t.show_loaded();
+        let asked = {
+            // Not in `show_grown`: the late loads above call it too.
+            let _grown = frame_time::stream_timer(Metric::StreamGrown);
+            t.show_grown()
+        };
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
             if !unlocked {
@@ -2424,7 +2468,9 @@ pub(super) fn take_dispatch_writes(t: &mut MetalTitle) {
         drain_barrier_owned(t);
     }
     if super::textures::barrier_ownership() || super::textures::written_before_sync() {
-        for key in t.host.take_gpu_written() {
+        let written = t.host.take_gpu_written();
+        frame_time::count(Metric::WrittenBefore, written.len() as u64);
+        for key in written {
             t.gpu_written(key);
         }
     }
@@ -2911,6 +2957,8 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
     use super::memory::{PoolInfo, PoolObserver};
 
     let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // With it the drain leaves the entry of a texture that is not loaded yet to the submission.
+    let _off = super::textures::switch::force_off(super::textures::switch::LOADED_ENTRIES);
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -3076,8 +3124,9 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
     use super::memory::{PoolInfo, PoolObserver};
 
     let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // With it `old`, whose entry goes to another view at once, has no texture to cover.
-    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS);
+    // With the first `old`, whose entry goes to another view at once, has no texture to cover; with the second the drain
+    // leaves its entry to the submission.
+    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS | super::textures::switch::LOADED_ENTRIES);
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -3199,8 +3248,9 @@ fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten
     use super::memory::{PoolInfo, PoolObserver};
 
     let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // With it `old`, whose entry goes to another view at once, has no texture to cover.
-    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS);
+    // With the first `old`, whose entry goes to another view at once, has no texture to cover; with the second the drain
+    // leaves its entry to the submission.
+    let _off = super::textures::switch::force_off(super::textures::switch::SHOWN_LEVELS | super::textures::switch::LOADED_ENTRIES);
     if with_title(|_| ()).is_none() {
         return;
     }
@@ -3543,6 +3593,66 @@ fn concurrent_resource_lifecycle_and_recording_do_not_stall_during_submission() 
     drop(region);
 }
 
+/// A submission takes the lock, which takes in the new resources; the title makes a texture and its view;
+/// the submission takes the views queued since. The view finds its texture. Without the switch it does not,
+/// and the next lock leaves the texture waiting.
+#[cfg(test)]
+#[test]
+fn a_texture_made_while_a_submission_takes_the_views_is_there_for_its_view() {
+    use super::memory::{PoolInfo, PoolObserver};
+    use baremetal_formats::texture::Swizzle;
+
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    let Some(region) = baremetal_metal::mem::Region::new(0x10000, None) else {
+        return;
+    };
+    let base = region.ptr as usize;
+    let pool_info = PoolInfo { id: usize::MAX - 0x1227, base, len: 0x10000, memory_entry: None };
+    let slots = Box::new([0u32; 8 * 2]);
+    let start = slots.as_ptr() as u64;
+    pools().pool_created(&pool_info);
+    pools().mapped(base, 0x10000, &pool_info, 0);
+    heap_created(start, false, 2, false);
+    let mut cleanup = DeferredTitleCleanup {
+        holder: None,
+        keys: Vec::new(),
+        heap_start: Some(start),
+        pool_info: Some(pool_info),
+    };
+    with_title(|t| heap_of(t, start)).flatten().expect("a host heap");
+
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    for (slot, on) in [(0, false), (1, true)] {
+        let _switch = if on { switch::force(switch::CREATIONS_FIRST) } else { switch::force_off(switch::CREATIONS_FIRST) };
+        let handle = start + slot * 32;
+        let mut prepared = prepare_deferred_offlock();
+        let mut submission = lock(Metric::HoldSubmit);
+        let key = std::thread::scope(|s| {
+            let made = s.spawn(|| {
+                let _defer = TestDeferGuard::enter();
+                let texture = crate::resource::test_texture_at(base as u64 + slot * 0x1000, (16, 16), 1, 28, Swizzle::LINEAR.0, 0);
+                crate::descriptor::create_srv(std::ptr::null(), texture, &srv, handle);
+                texture as usize
+            });
+            made.join().unwrap()
+        });
+        cleanup.keys.push(key);
+        submission.drain_deferred(Some(&mut prepared));
+        let host = &submission.as_ref().expect("the host's state").0.host;
+        assert_eq!((host.knows(key), host.mirrored_record(handle).is_some()), (on, on));
+        drop(submission);
+        recycle_prepared(prepared);
+        with_title(|t| assert_eq!(t.has_pending_texture(key), !on));
+        assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(key as This, 0x10)(key as This), 0);
+    }
+    drop(cleanup);
+    drop(region);
+}
+
 #[cfg(test)]
 #[test]
 fn concurrent_deferred_drains_preserve_strict_fifo_across_offlock_prepare_and_heap_release() {
@@ -3852,6 +3962,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         trace_present(resource, planes);
     }
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    baremetal_metal::gfx::structures::PICTURE.store(frame + 1, Ordering::Relaxed);
     pipeline_trace::present(frame);
     note_present_gap();
     super::exposure::presented();
@@ -3868,6 +3979,7 @@ fn present_now(queue: usize, keys: &[usize]) {
     fence_access::prepare_queue(queue);
     let mut prepared = prepare_deferred_offlock();
     let shown = with_title_draining_kind(Metric::HoldOther, &mut prepared, |t| {
+        super::vertex_stride::again(t);
         super::ic_trace::present(t);
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue);
@@ -3884,6 +3996,7 @@ fn present_now(queue: usize, keys: &[usize]) {
     }
     super::ab::present(presented, &SUBMIT_ORDER);
     super::title_scales::present();
+    super::title_knobs::present();
     super::present_dump::presented(queue, keys);
     baremetal_metal::gfx::pace_frame_flights(
         frame_pace_target(),
@@ -3891,8 +4004,18 @@ fn present_now(queue: usize, keys: &[usize]) {
     );
 }
 
-/// `BAREMETAL_FRAME_PACE_TARGET`, read once: the in-flight command buffers a present waits down to.
+/// The in-flight command buffers a present waits down to: `BAREMETAL_FRAME_PACE_TARGET`, or the
+/// default in a phase of an A/B run without it.
 fn frame_pace_target() -> u64 {
+    if super::ab::Switch::FramePace.enabled(true) {
+        frame_pace_at_launch()
+    } else {
+        baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS
+    }
+}
+
+/// `BAREMETAL_FRAME_PACE_TARGET`, read once.
+pub(super) fn frame_pace_at_launch() -> u64 {
     static TARGET: OnceLock<u64> = OnceLock::new();
     *TARGET.get_or_init(|| {
         let default = baremetal_metal::gfx::FRAME_BOUNDARY_TARGET_FLIGHTS;
@@ -4527,7 +4650,9 @@ fn apply_realize(
         // A view of a texture object that no list has used yet.
         crate::descriptor::CreatedRealize::Object(r) => {
             let _realize = Timer::new(Metric::Realize);
-            t.realize(r);
+            if !t.realize(r) {
+                count_view_ahead(t, r);
+            }
         }
         crate::descriptor::CreatedRealize::Nothing => {}
     }
@@ -4571,14 +4696,14 @@ pub(crate) fn pass_note_barrier(this: This, what: &str) {
 }
 
 pub(crate) fn barrier(this: This) {
-    barrier_of(this, BarrierBefore::Title);
+    barrier_of(this, BarrierBefore::Title, None);
 }
 
-pub(crate) fn barrier_of(this: This, kind: BarrierBefore) {
+pub(crate) fn barrier_of(this: This, kind: BarrierBefore, names: Option<Arc<[super::list::Named]>>) {
     with_plain_list(this, |l| {
         let last = l.list.ends_with_barrier();
-        if l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || last.and(kind) != last {
-            l.list.barrier_of(kind);
+        if names.is_some() || l.fast.has_cmd_at(l.done.len(), l.list.cmds_len()) || last.and(kind) != last {
+            l.list.barrier_naming(kind, names);
         }
     });
 }
@@ -5576,7 +5701,11 @@ fn make_host_pipe(
             return Pipe::Refused(why::PUT_OFF_TRANSLATION);
         }
         return match (graphics.as_ref(), mesh.native_linked(pixel)) {
-            (Some(g), Ok(linked)) => linked_pipe(t, &linked, g, &format!("mesh {}", mesh.hash)),
+            (Some(g), Ok(linked)) => {
+                let made = linked_pipe(t, &linked, g, &format!("mesh {}", mesh.hash));
+                super::whole_wires::pair(t, mesh, pixel, &linked, g, &made);
+                made
+            }
             (_, Err(e)) => {
                 t.refused_translation(&name, e);
                 Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed)
@@ -5658,6 +5787,7 @@ fn make_host_pipe(
             Some(vs) => {
                 let made = t.render_pipe(vs, find("pixel"), &g, &name);
                 super::light_layers::pair(t, &stages, vs, find("pixel"), &g, &made);
+                super::vertex_stride::pair(t, vs, find("pixel"), &g, &name, &made);
                 made
             }
             None => {
@@ -5701,7 +5831,8 @@ pub fn prepare_compute(
     shaders: Vec<(String, baremetal_shader::emit::HostShader)>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
-    let prepared = in_rounds(&shaders, done, |t, open| t.prepare_compute_round(open));
+    // No title yet: nobody waits for the lock between the rounds.
+    let prepared = in_rounds(super::shaders::ToMake::all(&shaders), done, std::time::Duration::from_millis(5), |t, open| t.prepare_compute_round(open));
     with_title(|t| t.pair_second_forms(&shaders));
     if super::shaders::second_bits() != 0 {
         let programs = with_title(|t| t.host.second_forms.borrow().len());
@@ -5710,11 +5841,12 @@ pub fn prepare_compute(
     prepared
 }
 
-/// The rounds of [`prepare_compute`]: `round` gets what is open and returns what still is, how many
-/// it made and how many failed.
+/// The rounds of [`prepare_compute`], `pause` apart: `round` gets what is open and returns what still
+/// is, how many it made and how many failed.
 pub(super) fn in_rounds<T>(
     items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     done: &std::sync::atomic::AtomicUsize,
+    pause: std::time::Duration,
     mut round: impl FnMut(&mut MetalTitle, Vec<T>) -> (Vec<T>, usize, usize),
 ) -> PreparedCompute {
     // A queued Metal compile owns a copy of its DXIL (#8), so only so many are open. The next one
@@ -5726,15 +5858,18 @@ pub(super) fn in_rounds<T>(
     let mut waiting = items.into_iter();
     let total = waiting.len();
     let mut open = Vec::new();
-    loop {
+    while !super::first_drive::skipped() {
         open.extend(waiting.by_ref().take(OPEN - open.len()));
         let Some((still, m, f)) = with_title(|t| round(t, std::mem::take(&mut open))) else { break };
         (open, made, failed) = (still, made + m, failed + f);
         done.store(total - waiting.len() - open.len(), Ordering::Relaxed);
-        if !open.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        } else if waiting.len() == 0 {
+        // The title takes those past the compile limit when they are made: its start does not wait for them.
+        // shortcut: told by their number, so as many others can be left to it too, by name if a start leaves many.
+        if waiting.len() == 0 && open.len() <= baremetal_metal::compiles_past_limit() {
             break;
+        }
+        if !open.is_empty() {
+            std::thread::sleep(pause);
         }
     }
     let (conv_h1, conv_m1) = baremetal_metal::disk::counts();
@@ -7483,9 +7618,9 @@ pub(crate) fn vertex_buffers(this: This, start: u32, count: u32, views: &[Vertex
                 _ => (0, 0, 0),
             };
             if fast_vb {
-                super::list_local::set_vertex_buffer(l, slot, address, size);
+                super::list_local::set_vertex_buffer(l, slot, address, size, stride);
             } else {
-                l.list.set_vertex_buffer_sized(slot, address, size);
+                l.list.set_vertex_buffer_sized(slot, address, size, stride);
             }
             if l.strides.len() <= slot {
                 l.strides.resize(slot + 1, 0);
@@ -7626,7 +7761,7 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, record
 /// Presents so far ([`skipped_draw`]).
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub(super) fn presents() -> u64 {
+pub fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
 }
 
@@ -8041,6 +8176,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
+    super::draw_corners::note(this, [vertices.into(), instances.into(), first.into(), 0, first_instance.into()], false);
     if !root_trace_hashes().is_empty() {
         with_list(this, |_, l| trace_draw_arguments(l, [vertices.into(), instances.into(), first.into(), 0, first_instance.into()]));
     }
@@ -8113,6 +8249,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
+    super::draw_corners::note(this, [indices.into(), instances.into(), first.into(), base.into(), first_instance.into()], true);
     if !root_trace_hashes().is_empty() {
         with_list(this, |_, l| trace_draw_arguments(l, [indices.into(), instances.into(), first.into(), base.into(), first_instance.into()]));
     }
@@ -8180,6 +8317,9 @@ pub(crate) fn execute_indirect(
     count: Option<u64>,
 ) -> bool {
     use crate::signature::Command;
+    if matches!(command, Command::Draw | Command::DrawIndexed) {
+        super::draw_corners::note_record(this, records, command == Command::DrawIndexed);
+    }
     let at = |i: u32| records + u64::from(i) * u64::from(stride);
     match command {
         Command::DispatchMesh => {

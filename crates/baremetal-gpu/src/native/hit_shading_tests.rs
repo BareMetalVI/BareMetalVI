@@ -21,7 +21,10 @@ fn container(n: u32, names: &[u8]) -> Vec<u8> {
     dxbc::build(&parts)
 }
 
-const HIT: &[u8] = b"\x30\0\0\0..CS_RaytracingResolve\0";
+/// The `PSV0` part of a program that shades hits, with the hash of the entry point's name for the name.
+fn hit() -> Vec<u8> {
+    [b"\x30\0\0\0..", hit_shading::ENTRY.1.as_bytes(), b"\0"].concat()
+}
 
 /// Whether the title's `ExecuteIndirect` of one record at `record` puts a dispatch in `list`.
 fn recorded(list: This, record: u64) -> bool {
@@ -52,7 +55,7 @@ fn with_mode<R>(mode: PrepMode, f: impl FnOnce() -> R) -> R {
 #[test]
 fn hit_shading_is_left_out_only_while_no_ray_can_hit() {
     let Some(pool) = pool(9531, 1) else { return };
-    let (a, b, c) = (container(1, HIT), container(2, HIT), container(3, b"CS_RaytracingRayMiss"));
+    let (a, b, c) = (container(1, &hit()), container(2, &hit()), container(3, b"AnotherEntry"));
     assert!(!hit_shading::shades_hits(b"malformed") && !hit_shading::shades_hits(&test_compute_container(&[0xBF81_0000], &[], 5)));
     let (hit, asks, other) = (test_compute(&a), test_compute(&b), test_compute(&c));
     assert!(program(hit).is_some() && program(asks).is_some() && program(other).is_none());
@@ -92,7 +95,7 @@ fn hit_shading_is_left_out_only_while_no_ray_can_hit() {
 #[test]
 fn verify_sees_groups_the_gpu_wrote_just_before_the_dispatch() {
     let Some(pool) = pool(9532, 1) else { return };
-    let (a, b) = (container(4, HIT), container(5, HIT));
+    let (a, b) = (container(4, &hit()), container(5, &hit()));
     let (asks, idle) = (test_compute(&a), test_compute(&b));
     let (three, record, none) = (pool.va(0), pool.va(4096), pool.va(8192));
     pool.write(0, &[3u32, 1, 1]);

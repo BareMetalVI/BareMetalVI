@@ -433,6 +433,7 @@ unsafe fn key_event(event: *mut AnyObject, capture: impl Fn(bool)) -> bool {
     }
     if code == 53 && kind == 10 && !unsafe { msg_send![event, isARepeat] } {
         capture(false);
+        crate::warm::skip();
     }
     // F12 (kVK_F12) lets the cursor go, or takes it again (`BAREMETAL_MOUSE`).
     if code == 111 && input::mouse_on() {
@@ -1125,6 +1126,7 @@ unsafe fn event_loop(
     // SAFETY: AppKit owns the indicator as a subview of the game's window.
     let mut startup_loading = NonNull::new(unsafe { bm_startup_loading_attach(window) });
     let mut bar: Option<(Bar, std::time::Instant)> = None;
+    let mut place = (false, std::ptr::null_mut());
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -1213,6 +1215,16 @@ unsafe fn event_loop(
                 // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
                 let occlusion: usize = msg_send![window, occlusionState];
                 baremetal_gpu::set_window_hidden(minimized.as_bool() || occlusion & 2 == 0);
+                let style: usize = msg_send![window, styleMask];
+                let screen: *mut AnyObject = msg_send![window, screen];
+                // NSWindowStyleMaskFullScreen (1 << 14).
+                let now_at = (style & (1 << 14) != 0, screen);
+                if now_at != place && !screen.is_null() {
+                    place = now_at;
+                    let refresh: f64 = msg_send![screen, minimumRefreshInterval];
+                    let step: f64 = msg_send![screen, displayUpdateGranularity];
+                    baremetal_gpu::set_window_screen(place.0, refresh, step);
+                }
                 if let Some(indicator) = startup_loading {
                     if now >= next_menu_check
                         && prewarm.is_none()
