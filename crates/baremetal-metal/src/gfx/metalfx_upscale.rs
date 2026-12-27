@@ -175,7 +175,6 @@ impl Upscale {
                 MTLPixelFormat::RGB9E5Float => fsr.clone(),
                 MTLPixelFormat::R32Uint => fsr
                     .newTextureViewWithPixelFormat(MTLPixelFormat::RGB9E5Float)
-                    .inspect(|_| super::texture_layout::view(&pass.output, MTLPixelFormat::RGB9E5Float))
                     .ok_or("no R9G9B9E5 view of FidelityFX's output")?,
                 other => return Err(format!("FidelityFX's output is {other:?}, not R9G9B9E5")),
             };

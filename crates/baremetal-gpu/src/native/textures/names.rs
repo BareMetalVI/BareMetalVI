@@ -138,7 +138,7 @@ impl Title<Metal> {
             let under_way = self.budget.frame_names.under_way.mode != Mode::Off;
             let census = super::copy_census::on();
             let watched = self.let_go.reads_names();
-            let mut own = (bring_back || under_way || census || watched).then(|| {
+            let own = (bring_back || under_way || census || watched).then(|| {
                 let names = super::super::list_local::scan_names_for_lists(self, lists);
                 if watched {
                     names.iter().for_each(|&key| self.target_named(key));
@@ -155,11 +155,6 @@ impl Title<Metal> {
                 }
                 names
             });
-            if baremetal_metal::gfx::texture_layout::metering() {
-                let keys = own.get_or_insert_with(|| prepared.as_ref().map_or_else(
-                    || super::super::list_local::scan_names_for_lists(self, lists), |p| p.names(self, lists)));
-                super::at_use::meter_names(keys.iter().copied());
-            }
             let scan_names = |t: &Self| own.clone().unwrap_or_else(|| prepared.as_ref().map_or_else(
                 || super::super::list_local::scan_names_for_lists(t, lists), |p| p.names(t, lists)));
             if mode == Mode::Off {

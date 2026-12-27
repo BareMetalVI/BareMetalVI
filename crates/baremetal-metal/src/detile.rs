@@ -482,25 +482,6 @@ pub(crate) fn detile_batch(dev: &ProtocolObject<dyn MTLDevice>, inputs: &[Input<
     ok
 }
 
-/// Asks for the chip's own layout of `textures` and waits for it, as `detile_batch` waits for its copies: no command
-/// buffer that reads them can be made before, and no later write by the processor meets it.
-pub(crate) fn gpu_layout<'a>(dev: &ProtocolObject<dyn MTLDevice>, textures: impl Iterator<Item = &'a ProtocolObject<dyn MTLTexture>>) -> bool {
-    let Some((queue, _, staging)) = acquire_detiler(dev, 0) else { return false };
-    release_staging(dev, staging);
-    (|| {
-        let cb = queue.commandBuffer()?;
-        let blit = cb.blitCommandEncoder()?;
-        textures.for_each(|t| blit.optimizeContentsForGPUAccess(t));
-        blit.endEncoding();
-        let commit_gate = crate::gfx::RESIDENCY.changes()?;
-        cb.commit();
-        drop(commit_gate);
-        cb.waitUntilCompleted();
-        Some(cb.status() == MTLCommandBufferStatus::Completed)
-    })()
-    .unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

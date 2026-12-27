@@ -5691,16 +5691,6 @@ pub(super) fn execute_sync_uploads(pending: &PendingSyncApply) {
     let uploads = &pending.uploads;
     let bytes: usize = uploads.iter().flat_map(|u| &u.levels).map(|l| l.texels.len()).sum();
     sync_prepare::uploading(uploads.len(), bytes);
-    // Before the uploads: they make a texture a filled one.
-    let first = baremetal_metal::gfx::texture_layout::first_fills(uploads.iter().enumerate().filter(|(_, u)| !u.blank).map(|(i, u)| (i, &u.target)));
-    upload_all(uploads, bytes);
-    if !baremetal_metal::gfx::texture_layout::request(&first) {
-        first.iter().for_each(|&(i, target)| upload_levels_target(target, &uploads[i].levels));
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn upload_all(uploads: &[PendingUpload], bytes: usize) {
     // Waking the helpers costs more than a few small copies.
     if uploads.len() < 2 || bytes < 256 * 1024 {
         for u in uploads {

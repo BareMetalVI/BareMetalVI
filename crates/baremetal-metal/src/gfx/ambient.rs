@@ -249,7 +249,6 @@ fn pass_image(stage: AmbientStage, image: &Texture) -> Result<RawTexture, String
     }
     texture
         .newTextureViewWithPixelFormat(MTLPixelFormat::R32Uint)
-        .inspect(|_| super::texture_layout::view(image, MTLPixelFormat::R32Uint))
         .ok_or("no R32Uint view for ambient output".into())
 }
 
