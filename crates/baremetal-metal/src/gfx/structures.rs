@@ -348,6 +348,10 @@ pub(crate) struct Structures {
     /// Of the submission being put together.
     load: slow::Load,
     refit: bool,
+    /// Rays are traced in hardware. In software (Apple7, macOS 27.3) a refitted top level loses
+    /// instances, and the third refit of one in an encoder crashes: there each is built in full
+    /// (#1217).
+    hardware: bool,
     bunch: bool,
     /// Frames so far, and the top levels built in this one: the next begins as one is built again,
     /// or after 32.
@@ -814,6 +818,8 @@ impl Structures {
             again,
             load: slow::Load::default(),
             refit,
+            // Apple9 is the first family that has it.
+            hardware: metal.dev.supportsFamily(MTLGPUFamily::Apple9),
             bunch: refit::bunch(),
             frame: 0,
             seen: Vec::new(),
@@ -1182,7 +1188,7 @@ impl Structures {
                 (bottom, meant && good)
             })
             .collect();
-        let may = self.tops > 0 && refit::may(true);
+        let may = self.tops > 0 && self.hardware && refit::may(true);
         frame_time::count(Metric::RtTopFullOff, u64::from(self.tops > 0 && !may));
         self.counts.past_index += u64::from(self.tops > 0 && instances.len() > 1 << 16);
         let seated = may.then(|| {
