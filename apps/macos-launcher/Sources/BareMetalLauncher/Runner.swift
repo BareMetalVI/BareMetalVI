@@ -27,6 +27,7 @@ final class GameRunner {
     var reportMessage: String?
     /// Set when a run ended by itself before the title started.
     var failure: StartFailure?
+    var previousSessionPID: Int32?
     /// Everything the script of the last run said; `output` holds only the end of a very long one.
     nonisolated static var outputFile: URL { StartFailure.logs.appendingPathComponent("start.log") }
 
@@ -70,6 +71,8 @@ final class GameRunner {
 
     func launch(_ launch: Launch, store: SettingsStore) {
         guard !isActive else { return }
+        previousSessionPID = Self.gamePID(in: Self.processList("pid=,comm="))
+        guard previousSessionPID == nil else { return }
         let shots = Shell.supportDirectory.appendingPathComponent("shots/\(Self.stamp())", isDirectory: true)
         try? FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
 
@@ -168,14 +171,28 @@ final class GameRunner {
 
     /// The processes below one of ours, from `ps`.
     private static func children(of root: Int32) -> [Int32] {
+        descendants(of: root, in: processList("pid=,ppid="))
+    }
+
+    private static func processList(_ fields: String) -> String {
         let ps = Process()
         let pipe = Pipe()
         ps.executableURL = URL(fileURLWithPath: "/bin/ps")
-        ps.arguments = ["-axo", "pid=,ppid="]
+        ps.arguments = ["-axo", fields]
         ps.standardOutput = pipe
-        guard (try? ps.run()) != nil else { return [] }
-        let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        return descendants(of: root, in: text)
+        guard (try? ps.run()) != nil else { return "" }
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+
+    nonisolated static func gamePID(in processList: String) -> Int32? {
+        for line in processList.split(separator: "\n") {
+            let fields = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard fields.count == 2, let pid = Int32(fields[0]) else { continue }
+            let name = fields[1].trimmingCharacters(in: .whitespaces).lowercased()
+            // macOS may print only the parenthesized name while the process exits.
+            if name == "baremetal" || name == "(baremetal)" || name.hasSuffix("/baremetal") { return pid }
+        }
+        return nil
     }
 
     nonisolated static func descendants(of root: Int32, in ps: String) -> [Int32] {

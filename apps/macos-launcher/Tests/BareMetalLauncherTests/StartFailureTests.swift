@@ -3,6 +3,16 @@ import XCTest
 @testable import BareMetalLauncher
 
 final class StartFailureTests: XCTestCase {
+    func testGameProcessDetectionIncludesAnExitingProcess() {
+        let otherProcesses = """
+            17 /Applications/BareMetalVI Launcher.app/Contents/MacOS/BareMetalLauncher
+            23 /tmp/baremetal-helper
+        """
+        XCTAssertNil(GameRunner.gamePID(in: otherProcesses))
+        XCTAssertEqual(GameRunner.gamePID(in: otherProcesses + "\n  42 (baremetal)"), 42)
+        XCTAssertEqual(GameRunner.gamePID(in: otherProcesses + "\n  51 /Volumes/Test SSD/baremetal.app/Contents/MacOS/baremetal"), 51)
+    }
+
     /// Like a tester's output: hundreds of warnings of our own code around the one line that matters.
     private static let rust = """
         warning: unused variable: `connection`
