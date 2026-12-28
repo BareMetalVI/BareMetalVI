@@ -190,14 +190,15 @@ final class GameRunner {
     }
 
     nonisolated static func currentGamePID() -> Int32? {
-        gamePID(in: processList("pid=,comm="))
+        gamePID(in: processList("pid=,ppid=,comm="), launcher: getpid())
     }
 
-    nonisolated static func gamePID(in processList: String) -> Int32? {
+    /// A child of the launcher itself is its shader cache warm-up, which runs the same program: a game runs below a script.
+    nonisolated static func gamePID(in processList: String, launcher: Int32) -> Int32? {
         for line in processList.split(separator: "\n") {
-            let fields = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-            guard fields.count == 2, let pid = Int32(fields[0]) else { continue }
-            let name = fields[1].trimmingCharacters(in: .whitespaces).lowercased()
+            let fields = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+            guard fields.count == 3, let pid = Int32(fields[0]), Int32(fields[1]) != launcher else { continue }
+            let name = fields[2].trimmingCharacters(in: .whitespaces).lowercased()
             // macOS may print only the parenthesized name while the process exits.
             if name == "baremetal" || name == "(baremetal)" || name.hasSuffix("/baremetal") { return pid }
         }
