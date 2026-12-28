@@ -1424,10 +1424,29 @@ mod title_async_tests {
     use std::mem::offset_of;
     use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
+    /// A recording thread's context for the second queue.
+    struct Context {
+        /// Set by recording into it. Only opening it clears that.
+        work: AtomicU8,
+    }
+
+    static CONTEXTS: [Context; title_async::THREADS] =
+        [const { Context { work: AtomicU8::new(0) } }; title_async::THREADS];
+
+    /// What the title keeps of a recording thread.
+    #[repr(C, align(64))]
+    struct Thread {
+        context: AtomicUsize,
+    }
+    const _: () = assert!(size_of::<Thread>() == title_async::THREAD_SIZE);
+
     struct Title {
         byte: AtomicU8,
-        /// A fence and a recording context of the second queue.
-        made: [AtomicUsize; 2],
+        /// A fence of the second queue.
+        fence: AtomicUsize,
+        threads: [Thread; title_async::THREADS],
+        /// Frames in which the map would have flushed a context that is not open.
+        crashes: Mutex<Vec<usize>>,
         /// Semaphores: draw lists built, the render thread may go on, frame recorded.
         built: AtomicUsize,
         go_on: AtomicUsize,
@@ -1446,7 +1465,9 @@ mod title_async_tests {
 
     static TITLE: Title = Title {
         byte: AtomicU8::new(1),
-        made: [const { AtomicUsize::new(0) }; 2],
+        fence: AtomicUsize::new(0),
+        threads: [const { Thread { context: AtomicUsize::new(0) } }; title_async::THREADS],
+        crashes: Mutex::new(Vec::new()),
         built: AtomicUsize::new(0),
         go_on: AtomicUsize::new(0),
         recorded: AtomicUsize::new(0),
@@ -1532,7 +1553,16 @@ mod title_async_tests {
                     return;
                 }
                 self.ask(frame);
+                let open = self.byte.load(Relaxed) == 1;
+                let made = || CONTEXTS.iter().zip(&self.threads).filter(|(_, t)| t.context.load(Relaxed) != 0);
+                if open {
+                    made().for_each(|(context, _)| context.work.store(1, Relaxed));
+                }
                 std::thread::sleep(Duration::from_millis(2));
+                // The map: it flushes the contexts marked for work, open or not.
+                if !open && made().any(|(context, _)| context.work.load(Relaxed) == 1) {
+                    lock(&self.crashes).push(frame);
+                }
                 self.ask(frame);
                 let lock_step = self.lock_step.load(Relaxed);
                 if !lock_step {
@@ -1563,12 +1593,13 @@ mod title_async_tests {
             title_async::hold([
                 TITLE.byte.as_ptr() as usize,
                 TITLE.recorded.as_ptr() as usize,
-                TITLE.made[0].as_ptr() as usize,
-                TITLE.made[1].as_ptr() as usize,
+                TITLE.fence.as_ptr() as usize,
+                TITLE.threads[0].context.as_ptr() as usize,
                 object,
                 offset_of!(Title, built),
                 object,
                 offset_of!(Title, first_node),
+                offset_of!(Context, work),
             ]);
         }
 
@@ -1583,10 +1614,13 @@ mod title_async_tests {
             };
             turn(Loading, 1);
             turn(Play, 1);
-            TITLE.made[0].store(1, Relaxed);
+            TITLE.fence.store(1, Relaxed);
             turn(Play, 1);
             // Now it has all it needs for a later 1.
-            TITLE.made[1].store(1, Relaxed);
+            // The last thread is without a context.
+            for (thread, context) in TITLE.threads.iter().zip(&CONTEXTS).take(title_async::THREADS - 1) {
+                thread.context.store(context as *const Context as usize, Relaxed);
+            }
             turn(Emptied, 1);
             turn(Play, 0);
             turn(Loading, 0);
@@ -1611,6 +1645,7 @@ mod title_async_tests {
             TITLE.recorded();
             TITLE.close(END);
         });
+        assert_eq!(*lock(&TITLE.crashes), [0usize; 0], "frames with the byte at 0 and a context marked for work");
         for (frame, told) in lock(&TITLE.told).iter() {
             assert!(told.iter().all(|told| *told == expected[*frame]), "frame {frame} was told {told:?}");
         }
