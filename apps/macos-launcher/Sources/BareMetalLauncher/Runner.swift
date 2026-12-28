@@ -55,6 +55,11 @@ final class GameRunner {
     private var environment: [String: String] = [:]
     private var checkout: URL?
     private var runSaveDirectory: URL?
+    private let gameProcess: () -> Int32?
+
+    init(gameProcess: @escaping () -> Int32? = GameRunner.currentGamePID) {
+        self.gameProcess = gameProcess
+    }
 
     struct Launch {
         var build: BuildInfo
@@ -71,7 +76,7 @@ final class GameRunner {
 
     func launch(_ launch: Launch, store: SettingsStore) {
         guard !isActive else { return }
-        previousSessionPID = Self.gamePID(in: Self.processList("pid=,comm="))
+        previousSessionPID = gameProcess()
         guard previousSessionPID == nil else { return }
         let shots = Shell.supportDirectory.appendingPathComponent("shots/\(Self.stamp())", isDirectory: true)
         try? FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
@@ -174,7 +179,7 @@ final class GameRunner {
         descendants(of: root, in: processList("pid=,ppid="))
     }
 
-    private static func processList(_ fields: String) -> String {
+    private nonisolated static func processList(_ fields: String) -> String {
         let ps = Process()
         let pipe = Pipe()
         ps.executableURL = URL(fileURLWithPath: "/bin/ps")
@@ -182,6 +187,10 @@ final class GameRunner {
         ps.standardOutput = pipe
         guard (try? ps.run()) != nil else { return "" }
         return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+
+    nonisolated static func currentGamePID() -> Int32? {
+        gamePID(in: processList("pid=,comm="))
     }
 
     nonisolated static func gamePID(in processList: String) -> Int32? {
