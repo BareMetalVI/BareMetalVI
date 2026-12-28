@@ -182,6 +182,26 @@ pub(crate) fn win32_error(e: &io::Error, path: &Path) -> u32 {
     }
 }
 
+/// Failed file calls other than "not found", by call and file.
+static FAILED: Mutex<std::collections::BTreeMap<(&str, PathBuf), u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Logs such a failure, the first and every power of two: the title repeats a failed read without end.
+fn warn_failed(call: &'static str, path: &Path, error: &io::Error) {
+    if error.kind() == io::ErrorKind::NotFound {
+        return;
+    }
+    let times = {
+        let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+        let times = failed.entry((call, path.to_owned())).or_default();
+        *times += 1;
+        *times
+    };
+    if times.is_power_of_two() {
+        tracing::warn!(call, path = %path.display(), %error, times, "a file call of the title failed");
+    }
+}
+
 // File handles.
 
 /// An open file and its file pointer.
@@ -264,6 +284,7 @@ fn create(path: Option<PathBuf>, access: u32, disposition: u32, flags: u32) -> *
             })))
         }
         Err(e) => {
+            warn_failed("CreateFileW", &path, &e);
             set_error(win32_error(&e, &path));
             invalid_handle()
         }
@@ -379,9 +400,10 @@ pub extern "system" fn ReadFile(
             Ok(0) => break,
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => {
+            Err(e) => {
                 #[cfg(target_os = "macos")]
                 baremetal_gpu::native::note_texture_write(buffer as usize, done);
+                warn_failed("ReadFile", &path_of(&f.file).unwrap_or_default(), &e);
                 set_error(ERROR_ACCESS_DENIED);
                 return 0;
             }
@@ -618,6 +640,7 @@ fn attributes(path: Option<PathBuf>) -> u32 {
     match std::fs::metadata(&path) {
         Ok(m) => attributes_of(&m),
         Err(e) => {
+            warn_failed("GetFileAttributesW", &path, &e);
             set_error(win32_error(&e, &path));
             INVALID_FILE_ATTRIBUTES
         }
@@ -1180,6 +1203,49 @@ mod tests {
     }
 
     #[test]
+    fn failures_other_than_not_found_are_noted_with_their_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let times = |call, path: &Path| {
+            let failed = FAILED.lock().unwrap();
+            failed.get(&(call, path.to_owned())).copied()
+        };
+        let open = |path: &Path| create(Some(path.to_owned()), GENERIC_READ, OPEN_EXISTING, 0);
+        let look = |path: &Path| GetFileAttributesW(wide(path.to_str().unwrap()).as_ptr());
+
+        let gone = dir.join("gone");
+        assert_eq!(open(&gone), invalid_handle());
+        assert_eq!(look(&gone), INVALID_FILE_ATTRIBUTES);
+        assert_eq!(times("CreateFileW", &gone), None);
+        assert_eq!(times("GetFileAttributesW", &gone), None);
+
+        let shut = dir.join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::set_permissions(&shut, PermissionsExt::from_mode(0o000)).unwrap();
+        let inside = shut.join("file");
+        assert_eq!(open(&inside), invalid_handle());
+        assert_eq!(look(&inside), INVALID_FILE_ATTRIBUTES);
+        std::fs::set_permissions(&shut, PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(times("CreateFileW", &inside), Some(1));
+        assert_eq!(times("GetFileAttributesW", &inside), Some(1));
+
+        // Open for writing only: every read is refused.
+        let path = dir.join("write-only");
+        let handle = new_handle(Object::File(Arc::new(FileObject {
+            file: File::create(&path).unwrap(),
+            position: Mutex::new(0),
+            writable: true,
+            append: false,
+        })));
+        let mut byte = 0u8;
+        for _ in 0..2 {
+            assert_eq!(ReadFile(handle, &mut byte, 1, std::ptr::null_mut(), std::ptr::null_mut()), 0);
+        }
+        assert_eq!(times("ReadFile", &path), Some(2));
+    }
+
+    #[test]
     fn a_drive_path_goes_under_its_folder_and_dotdot_stops_at_the_root() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("save.dat"), [7u8; 100]).unwrap();
@@ -1651,21 +1717,29 @@ mod tests {
     }
 }
 
-/// `BAREMETAL_TRACE_FILES=1`: reads per file (first and every power of two).
-fn trace_read(file: &File, len: u32) {
+/// Where an open file is.
+fn path_of(file: &File) -> Option<PathBuf> {
     use std::os::fd::AsRawFd;
     unsafe extern "C" {
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
-    static SEEN: Mutex<std::collections::BTreeMap<String, (u64, u64)>> =
-        Mutex::new(std::collections::BTreeMap::new());
     let mut buf = [0u8; 1024];
     // SAFETY: F_GETPATH (50) fills a PATH_MAX buffer.
     if unsafe { fcntl(file.as_raw_fd(), 50, buf.as_mut_ptr()) } < 0 {
-        return;
+        return None;
     }
     let end = buf.iter().position(|&b| b == 0).unwrap_or(0);
-    let path = String::from_utf8_lossy(&buf[..end]).into_owned();
+    Some(PathBuf::from(String::from_utf8_lossy(&buf[..end]).into_owned()))
+}
+
+/// `BAREMETAL_TRACE_FILES=1`: reads per file (first and every power of two).
+fn trace_read(file: &File, len: u32) {
+    static SEEN: Mutex<std::collections::BTreeMap<String, (u64, u64)>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    let Some(path) = path_of(file) else {
+        return;
+    };
+    let path = path.to_string_lossy().into_owned();
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let e = seen.entry(path.clone()).or_default();
     e.0 += 1;

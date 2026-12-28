@@ -43,6 +43,7 @@ pub(super) struct Chosen<B: GraphicsBackend> {
     ambient: Vec<(usize, AmbientPass<Rc<B::Texture>>)>,
     upscale: Vec<(usize, UpscalePass<Rc<B::Texture>>)>,
     structures: Vec<(usize, Rc<dyn Any>)>,
+    title_upscale: Vec<(usize, TitleUpscale<B>)>,
     track_hazards: bool,
     va_aliases: bool,
     guest_descriptors: bool,
@@ -122,7 +123,7 @@ impl<B: GraphicsBackend> Parts<'_, B> {
     fn can_go(&self) -> bool {
         !vertex_wait_trace::enabled()
             && self.prep.groups.iter().all(|group| match group {
-                Group::Ambient(_) | Group::Upscale(_) => false,
+                Group::Ambient(_) | Group::Upscale(_) | Group::TitleUpscale(_) => false,
                 Group::Clear(k) => !matches!(self.cmds[*k], Cmd::Clear { rects: Some(_), .. }),
                 _ => true,
             })
@@ -308,8 +309,8 @@ impl<B: GraphicsBackend> Parts<'_, B> {
         let mut second = chosen.second.iter().peekable();
         for g in groups.iter() {
             let start = dispatches.len();
-            if let Group::Compute(a, b) = g {
-                for k in *a..*b {
+            if let Group::Compute(..) | Group::TitleUpscale(_) = g {
+                for k in g.span().0..g.span().1 {
                     let Cmd::Dispatch {
                         pso,
                         heaps: h,
@@ -440,6 +441,10 @@ impl<B: GraphicsBackend> Parts<'_, B> {
                 Group::Compute(..) => {
                     let (s, e) = compute_spans[n];
                     Pass::Compute(&dispatches[s..e])
+                }
+                Group::TitleUpscale(_) => {
+                    let (s, e) = compute_spans[n];
+                    Pass::TitleUpscale(of(&chosen.title_upscale, n).expect(IS), &dispatches[s..e])
                 }
                 Group::Blit(a, b) => {
                     let mut ops = slabs.take_blits::<B>();
@@ -698,6 +703,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let structures = groups().filter(|(_, group)| matches!(group, Group::Structures(_)));
         let structures = structures.filter_map(|(n, _)| Some((n, made.next()??)));
         let structures = structures.collect();
+        let title_upscale = groups().filter_map(|(n, group)| match group {
+            Group::TitleUpscale(k) => Some((n, self.title_upscale(cmds[*k], &cmds[..*k]))),
+            _ => None,
+        });
+        let title_upscale = title_upscale.collect();
         Chosen {
             folds,
             second,
@@ -707,6 +717,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             ambient,
             upscale,
             structures,
+            title_upscale,
             track_hazards: baremetal_metal::gfx::track_compute_hazards(),
             va_aliases: self.memory.has_va_aliases(),
             guest_descriptors: self.guest_mode == PrepMode::On,

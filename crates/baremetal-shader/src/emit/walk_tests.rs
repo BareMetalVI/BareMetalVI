@@ -237,12 +237,14 @@ fn several_last_lanes_of_a_wave_keep_todays_form() {
     assert_eq!(compare_with(EARLY_ENDS, "last lanes", &body, 128), None);
 }
 
-/// The bit does nothing without that of this form, and to programs no lane ends early in.
+/// The bit does nothing without that of this form, and to programs no lane ends early in. Bit 1 alone
+/// does nothing to a program that is not on its list (`ENDS_EARLY`).
 #[test]
 fn early_ends_change_no_other_program() {
     let dxil = |body: &[u32], bits| translated(body, 128, bits).unwrap().dxil;
     for case in CASES.iter().chain(ENDED_EARLY) {
-        assert!(dxil(case.body, 0) == dxil(case.body, 16), "{}", case.name);
+        assert!(dxil(case.body, 0) == dxil(case.body, 1 | 16), "{}", case.name);
+        assert!(dxil(case.body, WALK) == dxil(case.body, WALK | 1), "{}", case.name);
         if case.sizes.contains(&128) && case.looped {
             assert!(dxil(case.body, WALK) == dxil(case.body, EARLY_ENDS), "{}", case.name);
         }

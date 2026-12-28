@@ -53,6 +53,8 @@ super::switches! {
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
         "Translates last runs' shaders and builds their compute pipelines before the title starts; 0 skips it";
+    PROTECT_GAME_DIR: String = "unset", App, Stable, Value,
+        "Folder of the game that neither run-native.sh's steps nor the program may write to; no start if it cannot be locked";
     SETTINGS_BINARY: String = "unset", App, Stable, Value,
         "Set by run-native.sh: the binary the in-game Settings window applies a new name or icon to";
     SETTINGS_HUD_PATH: String = "unset", App, Stable, Value,
@@ -84,11 +86,11 @@ super::switches! {
     FAULT_STACK: Bool = "off", Loader, Diagnostic, SetNotZero,
         "Logs a fault stack line of unwound return addresses after each first-chance exception's fault line";
     INTERFACE_PLANE: Bool = "off", Loader, Experimental, OnlyOne,
-        "Lift input and run: the interface in a plane of its own, laid out for 2160 lines at any OUTPUT (expires 2027-01-25)";
+        "Lift input and run: the interface in a plane of its own for 2160 lines; run-native.sh sets it on Series X below 4K";
     MAX_FRAME_DELTA: Float = "unset", Loader, Experimental, Value,
         "Lift input: title's frame step clamp 0.1, 0.125, 0.1333, 0.2 or 0.25 s (1/15 unset) (#153; expires 2026-12-20)";
     OUTPUT: Enum = "unset", Loader, Stable, Value,
-        "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160; other values warn";
+        "Title output size: 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160 or 3456x2160; other values warn";
     PEEK: List = "unset", Loader, Diagnostic, Value,
         "Comma list of hex RVAs: at a first-chance exception, logs those qwords of the faulting image and a call chain";
     RENDER_SCALE: Float = "unset", Loader, Stable, Value,
@@ -264,6 +266,8 @@ super::switches! {
         "Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines";
     COVER_AGAIN: Enum = "off", Gpu, Experimental, Value,
         "1: slots out of date amid a submission are read again in one go for all commands to come; verify (expires 2027-01-27)", requires SLOT_RUNS;
+    COVER_HOLD: Enum = "off", Gpu, Experimental, Value,
+        "1: a submission keeps the slots as they were read, whatever pages the title maps meanwhile; verify (expires 2027-01-10)", requires SLOT_RUNS;
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
     COVERED_LEVELS: Bool = "off", Gpu, Experimental, Number,
@@ -370,6 +374,10 @@ super::switches! {
         "1: also over slots of memory not noted and maps during the read; verify compares each slot (exp. 2027-01-26)", requires KEEP_COVER;
     KEEP_TYPED_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a table read again can make a typed view that an earlier command reads a plain buffer (expires 14 days after merge)";
+    KEY_LISTS: Enum = "off", Gpu, Experimental, Value,
+        "1: one walk takes all textures that went out of the lists of probes; verify compares the lists (expires 2027-01-27)";
+    LAMP_SHADOWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "0: lamps' shadow maps lose still shadows in arrays, and lighting misses what is drawn on top (#1154, exp. 2027-01-27)";
     LIGHT_LAYERS: Bool = "off", Gpu, Experimental, Number,
         "Each light of a light volume pass is drawn into a layer of its own, so that the GPU overlaps them (expires 2027-01-25)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -552,6 +560,8 @@ super::switches! {
         "1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16)";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each submission's CPU time, split into prep and encode+commit";
+    SPLIT_TAPS: Enum = "off", Gpu, Experimental, Value,
+        "1: the title's upscaler works on each input texel once, in a pass before; verify: counts what differs (exp. 2027-01-27)";
     SYNC_NAMED_AHEAD: Bool = "off", Gpu, Experimental, OnlyOne,
         "With SYNC_NAMED_THREADS, all 6 threads scan a submission, and are woken when it begins (expires 2027-01-25)", requires SYNC_NAMED_THREADS;
     SYNC_NAMED_OFFLOCK: Enum = "off", Gpu, Experimental, Value,
@@ -578,10 +588,12 @@ super::switches! {
         "1: a typed view read again stays a texel buffer for earlier work; verify: makes each anew too (expires 2027-01-26)";
     TEXTURE_AT_USE: Enum = "off", Gpu, Experimental, Value,
         "1: compares small linear textures the CPU rewrites at each submission; verify: logs old copies read; check: both";
+    TEXTURE_AT_REST: Bool = "off", Gpu, Experimental, Number,
+        "TEXTURE_AT_USE leaves out textures no heap entry shows until one does (expires 2027-01-27)", requires TEXTURE_AT_USE;
     TEXTURE_AT_USE_FAST: Enum = "off", Gpu, Experimental, Value,
         "Cheaper TEXTURE_AT_USE. 1: in pieces; 2: threads share them; 3: those without memory too; verify (expires 2027-01-26)", requires TEXTURE_AT_USE;
     TEXTURE_BACK: Enum = "water", Gpu, Experimental, Value,
-        "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
+        "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes and the photo; all: every one";
     TEXTURE_BACK_WATER_ALIGNED: Bool = "off", Gpu, Experimental, Number,
         "Needs 64 KiB alignment for water height copy-back in render XOR layout (from foxhound, #22, expires 2026-12-16)";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
@@ -766,6 +778,12 @@ super::switches! {
     // Metal
     AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
         "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
+    FSR4: String = "unset", Metal, Experimental, Value,
+        "FSR 4 runtime in place of the title's upscaler: its folder, or 0 for none; unset takes an installed FSR4Mac";
+    FSR4_BOTH: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "Makes the title's own upscale beside FSR 4's, so that both keep their history when AB_SCHEDULE turns FSR4", requires FSR4;
+    FSR4_MODEL: String = "full", Metal, Experimental, Value,
+        "Model of the FSR 4 runtime: lite, lite-rg, full or full-rg";
     CHECK_EARLY: Enum = "0", Metal, Experimental, Value,
         "1 checks a wave's indirect records beside the wave before, where they are final; verify compares (expires 2027-01-25)";
     COMPILE_AGAIN: Bool = "off", Metal, Experimental, OnlyOne,
@@ -814,6 +832,8 @@ super::switches! {
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     FRAME_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,
         "Commit half of a 16+ pass submission before encoding the rest (#23, expires 2026-12-16)";
+    LOSSLESS_TARGETS: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: colour targets no program may write are made so that the chip compresses them without loss (expires 2027-01-26)";
     MARK_UNREADY: Bool = "off", Metal, Diagnostic, OnlyOne,
         "Entries whose texture is not resident for running work yet name one of a colour that tells why (exp. 2027-01-26)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
@@ -861,11 +881,17 @@ super::switches! {
     PRESENT_BESIDE: Enum = "off", Metal, Experimental, Value,
         "Lets the title work beside made pictures. 1: they read a copy of its depth; 2: on a queue of their own (exp. 2027-01-27)", requires PRESENT_INTERPOLATION;
     PRESENT_INTERPOLATION: Enum = "off", Metal, Experimental, Value,
-        "MetalFX picture before each present; check: count, on: show, scene: made without UI (#153, expires 14 days after merge)";
+        "Made pictures. check: count, on: show (MetalFX), scene: by the title's motion, no UI (#153, expires 14 days after merge)";
+    PRESENT_INTERPOLATION_FACTOR: Int = "2", Metal, Experimental, Value,
+        "Pictures shown for each real one, itself counted: 2, 3 or 4 (expires 2027-01-27)", requires PRESENT_INTERPOLATION;
     PRESENT_LOWER_EDGE: Bool = "off", Metal, Experimental, OnlyOne,
-        "1: with scene, a shadow that stands still shows no second edge at the bottom of made pictures (expires 2027-01-26)", requires PRESENT_INTERPOLATION;
+        "1: with MORE_METALFX, a still shadow has no second edge at the bottom of made pictures (expires 2027-01-26)", requires PRESENT_INTERPOLATION;
+    PRESENT_MORE_METALFX: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: with scene MetalFX makes the pictures, as before: 2 to 4 times the cost at 2x, 5 to 8 at 3x, 4x (expires 2027-01-27)", requires PRESENT_INTERPOLATION;
+    PRESENT_MADE_SIZE: Int = "100", Metal, Experimental, Value,
+        "Width and height of made pictures in percent of the real ones, 50 to 100: cheaper and softer (expires 2027-01-27)", requires PRESENT_INTERPOLATION;
     PRESENT_ROAD_EDGE: Bool = "off", Metal, Experimental, OnlyOne,
-        "1: with scene, mends the edges of made pictures at speed; replaces the lower edge (expires 2027-01-26)", requires PRESENT_INTERPOLATION;
+        "1: with MORE_METALFX, mends the edges of made pictures at speed; replaces the lower edge (expires 2027-01-26)", requires PRESENT_INTERPOLATION;
     QUEUE_FENCE: Bool = "off", Metal, Experimental, OnlyOne,
         "1: the command buffers of a queue order their encoders with one fence, not a new one each (#1023, expires 2027-01-08)";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
@@ -942,6 +968,8 @@ super::switches! {
         "Uses the D3D12 WARP software adapter instead of hardware (Windows host only)";
 
     // Diag
+    UPSCALE_FRAMES: List = "unset", Diag, Diagnostic, Value,
+        "Test input: `<in>,<out>`: kept frames for the ignored test that upscales them, and the folder for its pictures";
     BCPACK_CASES: String = "unset", Diag, Diagnostic, Value,
         "Test input: folder of packed BCn chunks with reference outputs for the ignored bcpack reference test";
     BCPACK_TABLES: String = "unset", Diag, Diagnostic, Value,

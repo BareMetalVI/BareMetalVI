@@ -5,7 +5,8 @@
 //! - **16, early ends** (#745): with bit 33554432, a compute group of several console waves whose lanes
 //!   may end early, at a skip to the end of the program, takes that form too. Before, such lanes were
 //!   kept to the end (`ir::keep_lanes_to_end`), and with those skips went what shows that a group votes
-//!   there and that one lane of a wave is alone behind them. For tests: some programs run slower.
+//!   there and that one lane of a wave is alone behind them. Only programs that stored the same on the
+//!   GPU in both forms and ran faster (`walk::ENDS_EARLY`); with **16** every program, for tests.
 //! - **4, same stores** (#745): stores of one and the same constant to group memory need no group
 //!   barrier between them where the host splits a console wave: a dword that two of them reach holds
 //!   that constant in either order (`same_stores`). Before, each such store met all lanes.
@@ -141,8 +142,10 @@ pub(super) const NATIVE_HALVES: u32 = 65536;
 /// The bit of the votes of a group that is one console wave (`walk::one_wave`), with [`REAL_BRANCHES`].
 pub(super) const ONE_WAVE: u32 = 131072;
 /// The bit of real branches for groups of several waves whose lanes may end early, with
-/// [`REAL_BRANCHES`]: for tests.
-pub(super) const EARLY_ENDS: u32 = 16;
+/// [`REAL_BRANCHES`]: only the programs of `walk::ENDS_EARLY`.
+pub(super) const EARLY_ENDS: u32 = 1;
+/// [`EARLY_ENDS`] for every program, compared on the GPU or not: for tests.
+pub(super) const ALL_EARLY_ENDS: u32 = 16;
 /// The bit of the group memory stores of one constant (`same_stores`).
 pub(super) const SAME_STORES: u32 = 4;
 /// The bit of the barriers of our own that lose a needless fence (`bitcode/own_fences.rs`).

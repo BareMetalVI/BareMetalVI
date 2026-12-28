@@ -369,7 +369,7 @@ cargo build --release -p baremetal
 tools/macos/run-native.sh <game folder>
 ```
 
-When the lift folder has no lift yet, `run-native.sh` first runs `tools/macos/lift-all.sh` (about 40 minutes, once per game build). The default lift folder is the launcher's: `~/Library/Application Support/BareMetalVI Launcher/lift/<checkout path with / replaced by _>`. `--lifted <lift folder>` uses another folder, and `--relift` lifts again (incremental). The lift holds code made from the game, so it stays outside the repository and is never shared.
+When the lift folder has no lift yet, `run-native.sh` first runs `tools/macos/lift-all.sh` (about 40 minutes, once per game build). The default lift folders are the launcher's, one for each game build and set of baked settings: `~/Library/Application Support/BareMetalVI Launcher/lift/<build>-<settings>`. A new set, such as another output size, starts as a clone of the newest finished lift of the same build, and only the units that differ are compiled (3 of 332 for a size). `--lifted <lift folder>` uses another folder, and `--relift` lifts again (incremental). The lift holds code made from the game, so it stays outside the repository and is never shared.
 
 ### Lifting what the title runs (load-time patches)
 
@@ -377,7 +377,7 @@ The host patches a few sites of the title's code when it maps the image (`native
 
 Run `tools/macos/lift-all.sh <game folder> <lift dir> [jobs]` before starting the arm64 host, or let `run-native.sh` run it on the first run. Keep the lift directory outside the repository and the game folder. Use the same resolution, upscaler, render scale, and watchdog settings for both commands. The lift defaults to `BAREMETAL_OUTPUT=1280x720` and `BAREMETAL_UPSCALER=6`.
 
-The lift script skips generation and linking when the inputs match the last successful build and all libraries are present. A changed C unit or runtime header recompiles its affected objects. If the host exits with code 86 and records a new target, rerun the lift to use that target as a seed. The optional jobs argument limits Cargo, the recompiler, and Clang.
+The lift script skips generation and linking when the inputs match the last successful build and all libraries are present. A changed C unit or runtime header recompiles its affected objects, and so does an object that is empty; a changed compiler or flag recompiles all. If the host exits with code 86 and records a new target, rerun the lift to use that target as a seed. The optional jobs argument limits Cargo, the recompiler, and Clang.
 
 Build the host with `cargo build --release -p baremetal`. Start it with `tools/macos/run-native.sh [--lifted <lift dir>] <game folder>`.
 

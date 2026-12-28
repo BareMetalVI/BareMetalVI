@@ -150,10 +150,10 @@ typedef enum {
     NSAttributedString *_frames, *_cpu, *_ram, *_cpuLabel, *_ramLabel;
     NSArray<NSLayoutConstraint *> *_positionConstraints;
     BMHUDPosition _position;
-    double _fps, _load, _used, _total;
+    double _fps, _shown, _load, _used, _total;
     BOOL _compact, _minimal;
 }
-- (void)sample:(double)fps host:(const BMHostStats *)host;
+- (void)sample:(double)fps shown:(double)shown host:(const BMHostStats *)host;
 - (void)setMinimal:(BOOL)minimal;
 - (void)setPosition:(BMHUDPosition)position;
 @end
@@ -178,7 +178,7 @@ typedef enum {
     _accent = [[NSGradient alloc] initWithColors:@[rgb(0x77ffe2,1),rgb(0xffa3ae,1),rgb(0xffcc9a,1)]];
     _total = process.physicalMemory / 1e9;
     _load = NAN;
-    [self setFrameRate:NAN];
+    [self setFrameRate:NAN shown:NAN];
     _used = footprint();
     self.wantsLayer = YES;
     self.layer.cornerRadius = 8;
@@ -202,7 +202,7 @@ typedef enum {
     if (_minimal == minimal) return;
     _minimal = minimal;
     _corner.hidden = minimal;
-    [self setFrameRate:_fps];
+    [self setFrameRate:_fps shown:_shown];
     [self refresh];
 }
 
@@ -222,8 +222,8 @@ typedef enum {
     [NSLayoutConstraint activateConstraints:_positionConstraints];
 }
 
-- (void)sample:(double)fps host:(const BMHostStats *)host {
-    BOOL framesChanged = [self setFrameRate:fps];
+- (void)sample:(double)fps shown:(double)shown host:(const BMHostStats *)host {
+    BOOL framesChanged = [self setFrameRate:fps shown:shown];
     if (!host) {
         if (framesChanged) self.needsDisplay = YES;
         return;
@@ -232,18 +232,21 @@ typedef enum {
     _used = host->footprintGB;
     [self refresh];
 }
-- (BOOL)setFrameRate:(double)fps {
+// `shown`: real and generated pictures a second, NAN without frame generation. The colour goes by the real ones.
+- (BOOL)setFrameRate:(double)fps shown:(double)shown {
     if (fps < 0) fps = NAN;
     _fps = fps;
+    _shown = shown;
     NSColor *color = _minimal ? NSColor.whiteColor :
         rgb(fps < 15 ? 0xffada4 : fps < 30 ? 0xffdc92 : 0x93ffe7, 1);
     NSString *digits = number(fps, 1);
-    if (_frames && [_frames.string isEqualToString:[digits stringByAppendingString:@" FPS"]] &&
+    NSString *unit = isfinite(shown) ? [NSString stringWithFormat:@" FPS (%@ shown)", number(shown, 1)] : @" FPS";
+    if (_frames && [_frames.string isEqualToString:[digits stringByAppendingString:unit]] &&
         [[_frames attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL] isEqual:color]) {
         return NO;
     }
     NSMutableAttributedString *frames = [label(digits, _minimal ? 13 : 24, color, YES) mutableCopy];
-    [frames appendAttributedString:label(@" FPS", 13, color, YES)];
+    [frames appendAttributedString:label(unit, 13, color, YES)];
     if (frames.size.width != _frames.size.width) [self invalidateIntrinsicContentSize];
     _frames = frames;
     return YES;
@@ -324,8 +327,8 @@ void *bm_stats_attach(NSWindow *window) {
     return (__bridge void *)hud;
 }
 
-void bm_stats_update(void *hud, double fps, const BMHostStats *host) {
-    [(__bridge BMStatsHUD *)hud sample:fps host:host];
+void bm_stats_update(void *hud, double fps, double shown, const BMHostStats *host) {
+    [(__bridge BMStatsHUD *)hud sample:fps shown:shown host:host];
 }
 
 void bm_stats_set_minimal(void *hud, int minimal) {

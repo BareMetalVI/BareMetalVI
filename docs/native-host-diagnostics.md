@@ -84,6 +84,14 @@ Off by default, environment variables of the host process. The native host's swi
   when the device asked; `holes` of 1 to 250 ms in the title's own mix, with their frames (the title's mixer was late); the longest
   time between two passes of the title (`pass_us`) and two calls of the device (`device_us`); how late the sound clock woke
   (`clock_late_most_us`); packets, blocks and passes of the Opus, reverb and XMA decoders with their time; `opus_failed`;
+  `broken` samples of the mix that were NaN or infinite; `full_scale` seconds in a row at full scale (one warning at the
+  third, with the sources); for each kind of source
+  (`opus`, `xma`, `dsp_in` into the reverb, `dsp` out of it) `_peak` the loudest sample, `_loudest` its stream (for the reverb
+  the floats in its response) and `_wild` blocks that were no sound (NaN or over 4 times full scale; Opus and reverb ones are
+  silenced); `dsp_response` the strongest impulse response read (root of its energy), `dsp_late` those read only after
+  activation, `dsp_refused` those too strong to be one, and `dsp_freed` those whose memory held something else by the first
+  command, the strongest of them then `dsp_freed_response`; `xma_bad` frames that did not decode and `xma_full` samples at full
+  scale;
   `dsp_silenced` blocks that had sound going in and silence coming out; `xma_dry` rings the title had emptied before they were
   filled; the processor time of each of the title's sound threads, on the fastest cores + on the others, and its priority
   (`.._at`); the level of `BAREMETAL_SOUND_THREADS`, the threads that went to another (`sound_moves`) and those that macOS did

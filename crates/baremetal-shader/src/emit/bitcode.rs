@@ -16,6 +16,7 @@ mod legacy_mul;
 mod own_checks;
 mod own_fences;
 mod same_lanes;
+pub(super) mod split_taps;
 mod reuse;
 #[cfg(test)]
 mod execute;

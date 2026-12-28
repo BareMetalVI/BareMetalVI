@@ -354,7 +354,7 @@ not a claim that the observed `+0x55e56f8` crash is conclusively diagnosed.
 | Variable | Native behavior |
 |---|---|
 | `BAREMETAL_NO_HANG_WATCHDOG` | Defaults to `1` in both native `run` and the launcher. `0` preserves the watchdog. Each patched RVA is logged; unknown builds and byte mismatches are left alone. |
-| `BAREMETAL_OUTPUT=WxH` | Optional: `1280x720`, `1664x936`, `1920x1080`, `2560x1440`, `3840x2160`. Changes title output, not window size. |
+| `BAREMETAL_OUTPUT=WxH` | Optional: `1280x720`, `1664x936`, `1920x1080`, `2560x1440`, `3840x2160`, `3456x2160` (16:10). Changes title output, not window size. |
 | `BAREMETAL_RENDER_SCALE` | Optional `0.5` through `1.0`, for the title's own upscaler; FidelityFX's scale is unchanged. |
 | `BAREMETAL_UPSCALER` | Optional `6` (title's own) or `7` (FidelityFX). |
 | `BAREMETAL_REPORT_HDR=1` | Default off. Report enabled (`1`) and, for non-null info, write `[0.0,1600.0,1000.0]`. These are fixed Wine-route luminance values, not measured display capabilities. |
@@ -391,9 +391,12 @@ The title's audio DSP coprocessor convolves blocks of float samples with an impu
 (`crates/baremetal-hle/src/modules/dsp.rs`): room reverb, and what a radio or a loudspeaker does to its
 sound. Issue #26: outputs were always zeroed, so all of that played back silent.
 
-`StreamDesc::ir` holds the response as spectra. The title fills them in between `XDspActivate` and the
-first `XDspSubmitCommand`: at activation the memory is all zeros. For blocks of `B` samples there are
-`ir_floats / 2B - 1` parts of `2B` floats and an end part:
+`StreamDesc::ir` holds the response as spectra, and `XDspActivate` copies it (`Stream::read_response`). The title frees a
+response as soon as every stream that wants it is active, often before the first `XDspSubmitCommand`, and its heap then writes
+two addresses into the first four floats; a stream that took them for bins made noise at full scale of all its input. If the
+memory is still empty at activation, as for a response that is being loaded again, it is read at the first command that finds
+the end part, without those four floats. For blocks of `B` samples there are `ir_floats / 2B - 1` parts of `2B` floats and an
+end part:
 
 - Part `k` is the real FFT of `2B` samples, response blocks `k - 1` and `k` (zeros before the first), as
   pairs `(re, im)` of the bins below `B`; the first pair is bin 0 and bin `B`, both real. Measured on 22 responses
@@ -403,14 +406,16 @@ first `XDspSubmitCommand`: at activation the memory is all zeros. For blocks of 
 
 `PartitionedConvolver` uses the parts as they are, and the result is doubled (`RESPONSE_GAIN`). What the hardware does is not
 known; 2 was chosen by ear at a radio in the world. A stereo stream, a response without the end word and other
-block transforms stay silent (one warning for a response). `BAREMETAL_GUESS_DSP=1` gives such a convolution stream a
+block transforms stay silent (one warning for a response), and so does a response with a NaN or one that makes white noise more
+than 16 times louder (`STRONGEST`; the title's own: 0.5 to 2.7). An output block with a NaN or over 4 times full scale (`SANE`)
+becomes silence, and its stream forgets its history. `BAREMETAL_GUESS_DSP=1` gives such a convolution stream a
 synthetic decaying-noise tail of about 100 ms (`synthetic_ir`) instead. `gains` is read as one gain per output
 channel, which is a guess: the title was only seen to pass 1 and 1.
 
 `BAREMETAL_TRACE_DSP=1` logs the leading floats of `StreamDesc::ir` at activation (`trace_ir`).
 
-`BAREMETAL_DUMP_DSP=<dir>` writes at a stream's first command its whole response to `<dir>/stream<n>_ir.f32` (the
-title's bytes; capped at 16 Mi floats, logged if longer). Each command appends its gains and input block to
+`BAREMETAL_DUMP_DSP=<dir>` writes a stream's whole response to `<dir>/stream<n>_ir.f32` at activation, or at the first command
+if it was not there yet (the title's bytes; capped at 16 Mi floats, logged if longer). Each command appends its gains and input block to
 `<dir>/stream<n>_blocks.f32` and the block the stream wrote to `<dir>/stream<n>_out.f32`, until each stream's
 capture reaches 64 MiB. The capture files are the title's own audio data: never commit, attach or post them, as for the
 shader dumps.
@@ -424,8 +429,8 @@ property that stops the tail from clicking at block boundaries), and
 `BAREMETAL_GUESS_DSP` set, no longer returns digital silence for a convolution stream with real
 input), and `dump_captures_the_titles_ir_blocks_and_output` (`BAREMETAL_DUMP_DSP` writes the title's
 own IR, and every command's gains, input and output blocks, in order), and
-`a_mono_stream_convolves_with_the_titles_own_response` (a response in the title's layout, filled in after activation,
-gives the same as the direct convolution).
+`a_mono_stream_convolves_with_the_response_the_title_had_at_activation` (a response in the title's layout, freed before the
+first command, gives the same as the direct convolution).
 
 ## Upstream integrations
 

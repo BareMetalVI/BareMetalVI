@@ -38,6 +38,7 @@ pub(super) enum Switch {
     ValueEvents,
     SlotViews,
     ShaderOptB,
+    SplitTaps,
     MetalRtRefit,
     MetalRtTopRefit,
     MetalRtRefitBunch,
@@ -84,6 +85,7 @@ pub(super) enum Switch {
     PresentAside,
     GrownResident,
     LoadedResident,
+    TextureAtRest,
     TextureAtUseFast,
     TextureAtUseShared,
     VertexStride,
@@ -96,9 +98,12 @@ pub(super) enum Switch {
     LoadedBatch,
     KeepCoverLocal,
     CoverAgain,
+    CoverHold,
     TextureHashReuse,
     TextureSplit,
     RoadEdge,
+    PresentFactor,
+    PresentMadeSize,
     PlacedIndex,
     ResidencyDeadList,
     ExactOrder,
@@ -106,11 +111,13 @@ pub(super) enum Switch {
     FilmsFastLook,
     SoundThreads,
     SoundBelow,
+    Fsr4,
+    KeyLists,
 }
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 92] = [
+    const ALL: [(Self, switches::Switch); 99] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -135,6 +142,7 @@ impl Switch {
         (Self::ValueEvents, switches::VALUE_EVENTS),
         (Self::SlotViews, switches::SLOT_VIEWS),
         (Self::ShaderOptB, switches::SHADER_OPT_B),
+        (Self::SplitTaps, switches::SPLIT_TAPS),
         (Self::MetalRtRefit, switches::METAL_RT_REFIT),
         (Self::MetalRtTopRefit, switches::METAL_RT_TOP_REFIT),
         (Self::MetalRtRefitBunch, switches::METAL_RT_REFIT_BUNCH),
@@ -182,6 +190,7 @@ impl Switch {
         (Self::PresentAside, switches::PRESENT_BESIDE),
         (Self::GrownResident, switches::GROWN_RESIDENT),
         (Self::LoadedResident, switches::LOADED_RESIDENT),
+        (Self::TextureAtRest, switches::TEXTURE_AT_REST),
         (Self::TextureAtUseFast, switches::TEXTURE_AT_USE_FAST),
         (Self::TextureAtUseShared, switches::TEXTURE_AT_USE_FAST),
         (Self::TextureAtUseRest, switches::TEXTURE_AT_USE_FAST),
@@ -193,9 +202,12 @@ impl Switch {
         (Self::LoadedBatch, switches::LOADED_BATCH),
         (Self::KeepCoverLocal, switches::KEEP_COVER_LOCAL),
         (Self::CoverAgain, switches::COVER_AGAIN),
+        (Self::CoverHold, switches::COVER_HOLD),
         (Self::TextureHashReuse, switches::TEXTURE_HASH_REUSE),
         (Self::TextureSplit, switches::TEXTURE_SPLIT),
         (Self::RoadEdge, switches::PRESENT_ROAD_EDGE),
+        (Self::PresentFactor, switches::PRESENT_INTERPOLATION_FACTOR),
+        (Self::PresentMadeSize, switches::PRESENT_MADE_SIZE),
         (Self::PlacedIndex, switches::PLACED_INDEX),
         (Self::ResidencyDeadList, switches::RESIDENCY_DEAD_LIST),
         (Self::ExactOrder, switches::EXACT_ORDER),
@@ -203,6 +215,8 @@ impl Switch {
         (Self::FilmsFastLook, switches::FILMS_FAST_LOOK),
         (Self::SoundThreads, switches::SOUND_THREADS),
         (Self::SoundBelow, switches::SOUND_THREADS),
+        (Self::Fsr4, switches::FSR4),
+        (Self::KeyLists, switches::KEY_LISTS),
     ];
 
     /// The switch whose full name is `name`.
@@ -402,6 +416,7 @@ impl Schedule {
                 Switch::ValueEvents => super::title::value_events_at_launch() != 0,
                 // The second forms are made before the title starts.
                 Switch::ShaderOptB => super::shaders::second_bits() != 0,
+                Switch::SplitTaps => super::split_taps::at_launch(),
                 // 1 is the value of the launch, which the decode passes and the ray programs are made for.
                 Switch::MetalRtRefit
                 | Switch::MetalRtRefitBunch
@@ -417,6 +432,10 @@ impl Schedule {
                 Switch::FenceOfflock => registered.on(),
                 // Only a run started with it logs when its pictures came up, or what it changed in them.
                 Switch::DisplaySync | Switch::LowerEdge | Switch::RoadEdge => registered.on(),
+                // 1 is the value of the launch, 0 is 100.
+                Switch::PresentMadeSize => !matches!(registered.value().trim(), "" | "100"),
+                // 1 is the value of the launch, 0 is 2.
+                Switch::PresentFactor => matches!(registered.value().trim(), "3" | "4"),
                 // The index takes in the placements from the start on.
                 Switch::PlacedIndex => PrepMode::read(&switches::PLACED_INDEX) != PrepMode::Off,
                 // An Enum: only `1` hands anything over, and only with the switch that frees on that thread.
@@ -428,6 +447,8 @@ impl Schedule {
                 Switch::RayQueries => super::shaders::walks_in_turn(),
                 // 1 is the title's own, and only a run started with 0 has looked for its byte.
                 Switch::TitleAsync => super::title_async::held(),
+                // The runtime is loaded before the title starts; 0 is the title's own upscaler.
+                Switch::Fsr4 => super::fsr4::active(),
                 // 0 is the title's own.
                 Switch::SunShadowChecker => super::title_knobs::sun_held(),
                 // 1 is the mode it is started with, `on` or `scene`, with its layer and window title.
@@ -596,6 +617,8 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         baremetal_metal::present::set_lower_edge(Switch::LowerEdge.selected(overrides));
         baremetal_metal::gfx::hold_placed_let_go(Switch::PlacedLetGo.selected(overrides) == Some(false));
         baremetal_metal::present::set_road_edge(Switch::RoadEdge.selected(overrides));
+        baremetal_metal::present::set_made_size(Switch::PresentMadeSize.selected(overrides));
+        baremetal_metal::present::set_factor(Switch::PresentFactor.selected(overrides));
         thread::set_sound_level(
             Switch::SoundThreads.selected(overrides).map(|on| u8::from(on) + u8::from(Switch::SoundBelow.selected(overrides) == Some(true))),
         );

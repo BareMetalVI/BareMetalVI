@@ -9,6 +9,8 @@
 #[cfg(target_os = "macos")]
 pub mod cpu;
 #[cfg(target_os = "macos")]
+pub mod lock;
+#[cfg(target_os = "macos")]
 pub mod mem;
 #[cfg(target_os = "macos")]
 pub mod sync;

@@ -196,6 +196,7 @@ fn a_submission_is_encoded_as_the_submitting_thread_does_it() {
             texture: &depth,
             color: &color,
             mip: 0,
+            slice: 0,
             stencil,
             to_texture,
             size: [8, 8],

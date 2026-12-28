@@ -224,13 +224,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         frame_time::count(Metric::CoverRead, 1);
         // A reading that a mapping overtook has marked nothing.
         if self.slots.mode != PrepMode::Verify {
-            for (heap, _, wanted) in heaps.iter().filter(|h| h.1) {
-                let table =
-                    |run: Range<usize>| (heap.start, Rc::as_ptr(heap).cast(), run.start, run.end);
-                wanted.runs(|run| self.clean_tables.mark(table(run), now));
-            }
+            self.mark_read(heaps, now);
         }
         true
+    }
+
+    /// Notes the slots just read as clean under `now`.
+    pub(super) fn mark_read(&self, heaps: &[(Rc<NativeHeap<B>>, bool, Wanted)], now: Dependencies) {
+        for (heap, _, wanted) in heaps.iter().filter(|h| h.1) {
+            let table =
+                |run: Range<usize>| (heap.start, Rc::as_ptr(heap).cast(), run.start, run.end);
+            wanted.runs(|run| self.clean_tables.mark(table(run), now));
+        }
     }
 
     /// The memory that entry `index` shows, `size` bytes at `gpu`, by what its slot holds: if that is a view of as much, now
@@ -435,7 +440,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The words of entry `index` as the commands of this submission will find it, those of a typed buffer as of a plain one.
     /// `None` where the GPU is to translate a view that no one mapping holds: the CPU then writes it at the end.
-    fn will_show(&self, heap: &NativeHeap<B>, index: usize) -> Option<[u64; 3]> {
+    pub(super) fn will_show(&self, heap: &NativeHeap<B>, index: usize) -> Option<[u64; 3]> {
         let guest = heap.guest.borrow();
         if let Some((addr, size)) = guest.range(index).filter(|_| guest.claims(index)) {
             let mut pages = self.slots.pages.borrow_mut();
@@ -466,6 +471,7 @@ mod tests {
     use super::*;
     use crate::descriptor::View;
     use crate::native::memory::PoolObserver;
+    use baremetal_backend::backend::ComputeBackend as _;
     use PrepMode::{On, Verify};
 
     /// Memory of the title's own, outside the pools, and a page that no slot shows.
@@ -477,6 +483,8 @@ mod tests {
         let mut world = World::new((mode, true)).names();
         world.host.slots.keep = keep;
         world.host.slots.wide = PrepMode::Off;
+        // It would keep the slots before this switch is asked.
+        world.host.slots.hold.mode = PrepMode::Off;
         world.host.backend.jobs.replace(Some(VecDeque::new()));
         world.host.backend.recalls.set(true);
         for key in TEXTURES {
@@ -1101,6 +1109,134 @@ mod tests {
                 kept > 900 && ended > 200 && wide > kept + 300,
                 "of {counts:?}: {kept} submissions kept their slots, {ended} did not; {wide} with the wide switch"
             );
+        }
+    }
+
+    /// `BAREMETAL_COVER_HOLD`: with pages mapped under a submission, each command finds what it finds when they are mapped
+    /// after it. The next submission shows the same as a host that reads the tables of each later command again.
+    #[test]
+    fn a_held_submission_is_one_whose_pages_are_mapped_behind_it() {
+        let (mut held, mut moved) = (0, 0);
+        for seed in 1..=120 {
+            let pages = if seed > 60 { 1 + seed % 2 } else { 0 };
+            let mut random = random(seed);
+            // The one that holds, one whose pages are mapped behind each submission, and today's.
+            let mut worlds = [0; 3].map(|_| cut(world(On, false), pages));
+            worlds[0].host.slots.hold.mode = On;
+            for step in 0..50 {
+                for _ in 0..random(24) {
+                    let (index, kind, few) = (random(200) as usize, random(10), random(3) as usize);
+                    let at = 0x7000_0000 + random(4) * 0x1_0000 + random(256) * 256;
+                    let size = 16 * (1 + random(180) as u32);
+                    let stride = [4, 8, 16, 32, 48][random(5) as usize];
+                    for world in &mut worlds {
+                        let slot = &mut world.records[index];
+                        match kind {
+                            0..=2 => write_guest_slot(slot, u32::MAX, 1, cbv_vsharp(at, size)),
+                            3..=5 => write_guest_slot(
+                                slot,
+                                u32::MAX,
+                                1,
+                                struct_vsharp(at, size.div_ceil(stride), stride),
+                            ),
+                            6 => *slot = [0; 8],
+                            7 => world.record(index, &texture_view(TEXTURES[few], false)),
+                            8 => world.record(index, &View::Constant(at, size)),
+                            _ => world.record(
+                                index,
+                                &typed_view(0x7000_0000 + few as u64 * 0x1_8000, 64),
+                            ),
+                        }
+                    }
+                }
+                let tables: Vec<_> = (0..1 + random(7))
+                    .map(|_| {
+                        let (at, slots) = (random(200) as usize, 1 + random(90) as usize);
+                        (at, slots, None)
+                    })
+                    .collect();
+                let changes: Vec<_> = tables
+                    .iter()
+                    .map(|_| (random(3) == 0, random(4) * 0x1_0000, 1 + random(3) as usize))
+                    .collect();
+                let change = |world: &World, n: usize| {
+                    let (any, page, id) = changes[n];
+                    if any {
+                        map(world, 0x7000_0000 + page, id);
+                    }
+                };
+                let found = [0, 1, 2].map(|w| {
+                    prepare(&worlds[w], &tables, |n| if w != 1 { change(&worlds[w], n) })
+                });
+                (1..tables.len()).for_each(|n| change(&worlds[1], n));
+                if worlds[0].host.slots.held() {
+                    held += 1;
+                    moved += usize::from(found[0] != found[2]);
+                }
+                assert_eq!(found[0], found[1], "seed {seed}, step {step}");
+                let next = [0, 1, 2].map(|w| prepare(&worlds[w], &tables, |_| {}));
+                assert_eq!(next[0], next[1], "seed {seed}, step {step}");
+                assert_eq!(next[0], next[2], "seed {seed}, step {step}");
+            }
+        }
+        assert!(held > 1000 && moved > 300, "{held} submissions were held, {moved} show other pages");
+    }
+
+    /// The same: what a held slot still names outlives the work of its submission, though it was replaced or released amid it.
+    #[test]
+    fn what_a_held_slot_names_lives_until_its_work_is_done() {
+        for released in [false, true] {
+            let mut world = world(On, false);
+            world.host.slots.hold.mode = On;
+            world.host.backend.recalls.set(true);
+            // Over two pools: a buffer of its own.
+            let (at, len) = (0x7001_ff00, 512);
+            write_guest_slot(&mut world.records[0], u32::MAX, 1, struct_vsharp(at, 16, 32));
+            prepare(&world, &[(0, 1, None)], |_| {});
+            let span = Rc::downgrade(&world.host.span(at, len).unwrap().0);
+            let gone = || crate::native::memory::LET_GO.with(|l| l.borrow().contains(&2));
+            crate::native::memory::LET_GO.with(|l| l.borrow_mut().clear());
+
+            let list = world.list(&[(0, 1, None); 2]);
+            world.submit(&[]);
+            while world.run_job() {}
+            {
+                let _tables = world.host.clean_tables.begin(true);
+                world.host.take_slots(&[&list]);
+                let mut check = world.host.batch_tables(&[&list]);
+                for (n, (root, binding)) in world.host.table_commands(&[&list]).enumerate() {
+                    let was = world.host.will_show(&world.heap, 0);
+                    if n == 1 {
+                        map(&world, 0x7002_0000, 3);
+                        // Another command asks for the range: its buffer is made anew.
+                        world.host.span(at, len).unwrap();
+                        if released {
+                            world.host.memory.pool_released(&pool(2));
+                        }
+                    }
+                    check.sync_tables(&world.host, root, binding);
+                    if n == 1 {
+                        assert_eq!(world.host.slots.held(), !released);
+                        assert_eq!(world.host.will_show(&world.heap, 0) == was, !released);
+                    }
+                }
+            }
+            // It is handed in, and the GPU takes its time over the next ones too.
+            world.host.backend.jobs.borrow_mut().as_mut().unwrap().push_back(Vec::new());
+            let mark = world.host.backend.work_mark().unwrap();
+            for _ in 0..70 {
+                world.submit(&[(0, 1, None)]);
+                assert!(!world.host.backend.work_done(mark));
+                assert!(!gone(), "the released pool went too early");
+                // After a release the slot is read again and names the new buffer.
+                assert!(released || span.upgrade().is_some(), "the buffer went too early");
+            }
+            while world.run_job() {}
+            world.submit(&[]);
+            while world.run_job() {}
+            world.submit(&[]);
+            assert!(span.upgrade().is_none(), "released: {released}: it is never let go");
+            assert_eq!(gone(), released);
         }
     }
 }

@@ -159,7 +159,6 @@ struct SwitchesView: View {
 
 struct SwitchRow: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.theme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     var info: SwitchInfo
 
@@ -195,7 +194,7 @@ struct SwitchRow: View {
         .overlay(alignment: .leading) {
             if isSet {
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(colorScheme == .dark ? theme.accentSoft : theme.accent)
+                    .fill(Color.accentColor)
                     .frame(width: 2.5)
                     .padding(.vertical, 4)
                     .offset(x: -9)
@@ -248,7 +247,6 @@ struct SwitchRow: View {
 struct Tag: View {
     enum Tone { case neutral, accent, amber, rose }
 
-    @Environment(\.theme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     var text: String
     var tone: Tone = .neutral
@@ -265,7 +263,7 @@ struct Tag: View {
     private var foreground: Color {
         switch tone {
         case .neutral: .secondary
-        case .accent: colorScheme == .dark ? theme.accentSoft : theme.accent
+        case .accent: Color.accentColor
         case .amber: colorScheme == .dark ? Color(hex: 0xE8B25D) : Color(hex: 0x9A610C)
         case .rose: colorScheme == .dark ? Color(hex: 0xE58086) : Color(hex: 0xA8323B)
         }
@@ -274,7 +272,7 @@ struct Tag: View {
     private var background: Color {
         switch tone {
         case .neutral: Color.primary.opacity(0.06)
-        case .accent: theme.accent.opacity(colorScheme == .dark ? 0.16 : 0.11)
+        case .accent: Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.11)
         case .amber: Color.orange.opacity(colorScheme == .dark ? 0.16 : 0.12)
         case .rose: Color.red.opacity(colorScheme == .dark ? 0.16 : 0.10)
         }

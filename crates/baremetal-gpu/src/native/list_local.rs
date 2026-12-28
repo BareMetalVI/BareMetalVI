@@ -334,6 +334,8 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
     Some(match p {
         // Its two walks take turns: chosen under the title's lock.
         Pipe::Compute(pso) if t.own_walk(pso).is_some() => return None,
+        // It may become two dispatches (`split_taps.rs`).
+        Pipe::Compute(pso) if t.host.splits.borrow().contains_key(&(Rc::as_ptr(pso) as usize)) => return None,
         Pipe::Compute(pso) => PublishedPipe::Compute {
             threads: pso.threads,
             pso: TitleOwned::new(t, pso.clone(), retire_compute),

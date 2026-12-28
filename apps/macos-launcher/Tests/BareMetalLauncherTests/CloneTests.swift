@@ -1,6 +1,9 @@
 import XCTest
 @testable import BareMetalLauncher
 
+/// The checkout these tests lie in.
+let testedRepository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../..").standardizedFileURL
+
 final class CloneTests: XCTestCase {
     /// A stopped download leaves no clone behind, and the next try works.
     @MainActor
@@ -23,6 +26,12 @@ final class CloneTests: XCTestCase {
         XCTAssertTrue(Shell.isRepository(target))
         let ref = await Shell.git(["rev-parse", "--verify", "origin/main"], in: target)
         XCTAssertEqual(ref.status, 0)
+    }
+
+    func testTheRepositoryIsTheOneAroundTheApp() {
+        let app = testedRepository.appendingPathComponent("apps/macos-launcher/build/BareMetalVI Launcher.app")
+        XCTAssertEqual(Shell.repository(around: app)?.path, testedRepository.path)
+        XCTAssertNil(Shell.repository(around: URL(fileURLWithPath: "/Applications/BareMetalVI Launcher.app")))
     }
 
     func testAMissingConverterIsNamed() async {

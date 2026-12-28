@@ -203,6 +203,7 @@ mod tests {
         host.guest_mode = PrepMode::Off;
         // With it no command is late by a mapping that no slot shows.
         host.slots.keep = false;
+        host.slots.hold.mode = PrepMode::Off;
         host.backend.capture_details.set(true);
         let mut slots = [0u32; 8 * 32];
         let heap = constant_views(&host, &mut slots);

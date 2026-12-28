@@ -24,6 +24,10 @@
 //! its piece, in a town 8,000 looks a picture, most of them at textures whose memory the title has taken back. `verify`: `3`,
 //! and then a look as without it, which must find nothing that one with it cannot find.
 //!
+//! With `BAREMETAL_TEXTURE_AT_REST` what no heap entry shows is not looked at: 99 of 100 in a town, whose list grows to 50,000.
+//! Only a placed texture rests, that no work holds and that shares its copy with none ([`Title::evictable`]), as only an entry
+//! can bring it to a shader then. When one shows it again it is read whole before the work of that submission.
+//!
 //! `verify` leaves the copies as they are without the switch and logs those a submission names, by a table or
 //! by a heap index of its constants, that are not what memory holds, and those whose memory changed between
 //! their submission and the next frame. `check` does both: it must log no listed texture for a program that
@@ -34,7 +38,7 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use baremetal_backend::resources::ResourceBackend;
+use baremetal_backend::resources::{PresentBackend, ResourceBackend};
 use baremetal_core::fast_hash::HashMap;
 use baremetal_formats::texture::Swizzle;
 use baremetal_metal::frame_time::{Metric, Timer, count};
@@ -44,7 +48,7 @@ use baremetal_platform::mem::{Protect, next_region};
 use super::super::content_hash::{self, Hash};
 use super::super::glue::{Lists, presents};
 use super::super::memory::PoolTable;
-use super::{FastMap, Title, Tracked, UNORDERED_ACCESS, WATCH, Watch, Watched, probe_hash, visit_plain_l1, watch, watch_in};
+use super::{FastMap, Title, Tracked, UNORDERED_ACCESS, WATCH, Watch, Watched, is_placed_key, probe_hash, visit_plain_l1, watch, watch_in};
 
 /// Guess: what a CPU draws every frame is linear and small. (All the title's linear textures are.)
 const SMALL: usize = 64 << 10;
@@ -125,7 +129,7 @@ pub(super) fn uploaded<B: ResourceBackend>(key: usize, t: &Tracked<B>) {
 
 /// Lists `t` if its memory was written again since its first upload.
 fn list<B: ResourceBackend>(w: &mut Watch, now: u64, key: usize, t: &Tracked<B>) {
-    if t.uploads >= 2 && small_linear(t) {
+    if t.uploads >= 2 && small_linear(t) && !w.resting.contains_key(&key) {
         enter(w, key, (t.info.memory as usize, t.info.size, false, t.serial), t.uploads, now);
     }
 }
@@ -421,6 +425,88 @@ pub(super) fn by_index() -> Option<impl Fn(usize)> {
     })
 }
 
+/// `BAREMETAL_TEXTURE_AT_REST`.
+pub(super) fn rests() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    mode().0 && super::super::ab::Switch::TextureAtRest.enabled(*ON.get_or_init(|| baremetal_core::switches::TEXTURE_AT_REST.on()))
+}
+
+impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
+    /// Lets the listed textures rest that no heap entry shows, an eighth of the list at each call. Those to be read now:
+    /// an entry shows them again, or nothing is to rest (`on`).
+    pub(super) fn let_rest(&mut self, on: bool) -> Vec<usize> {
+        let mut woken = self.wake_shown();
+        if !on {
+            woken.extend(watch(|w| wake(w, w.resting.keys().copied().collect())));
+            return woken;
+        }
+        let part = self.sync_serial as usize % 8;
+        let mut keys: Vec<usize> = watch(|w| w.rewritten.keys().copied().filter(|key| key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61 == part).collect());
+        keys.retain(|&key| {
+            is_placed_key(key) && !self.unloaded.contains(&key) && !self.is_named(key)
+                && self.textures.get(&key).is_some_and(|t| t.last.is_some() && self.evictable(key, t))
+        });
+        keys.iter().for_each(|&key| self.host.shown_by_none(key));
+        count(Metric::TextureRested, keys.len() as u64);
+        watch(|w| for key in keys {
+            if let Some(listed) = w.rewritten.remove(&key) { w.resting.insert(key, listed); }
+        });
+        woken
+    }
+
+    /// The textures at rest that an entry shows by now, listed again: their copies may be old.
+    fn wake_shown(&mut self) -> Vec<usize> {
+        let mut keys = self.host.take_fresh();
+        if keys.is_empty() || watch(|w| w.resting.is_empty()) {
+            return Vec::new();
+        }
+        // An entry may name a texture that shares the copy of one at rest since.
+        for i in 0..keys.len() {
+            let owner = self.owner_of(keys[i]);
+            keys.extend([owner, self.sharing_object(owner).unwrap_or(owner)]);
+        }
+        watch(|w| wake(w, keys))
+    }
+
+    /// Reads those before the work of a submission whose sync is done, and with them what is written often and is not what
+    /// the copy holds: the title draws its occluders on other threads and is not always done when it submits.
+    pub(in crate::native) fn load_woken(&mut self) {
+        let mut keys = self.wake_shown();
+        if rests() {
+            let often: Vec<usize> = watch(|w| w.rewritten.iter().filter(|(_, l)| l.uploads >= OFTEN).map(|(&key, _)| key).collect());
+            keys.extend(self.not_as_memory(often));
+        }
+        if !keys.is_empty() {
+            self.load_now(keys);
+        }
+    }
+
+    /// Those of `keys` whose copy is not what memory holds.
+    fn not_as_memory(&self, mut keys: Vec<usize>) -> Vec<usize> {
+        let (pools, mut buf) = (self.host.memory(), Vec::new());
+        keys.retain(|key| self.textures.get(key).is_some_and(|t| {
+            t.last.is_some() && t.last != Some(probe_hash(Some(&pools), t.info.memory as usize, t.info.size, None, true, t.partial, &mut buf))
+        }));
+        keys
+    }
+
+    /// The work of a submission is encoded: counts those that an entry has shown only since [`Self::load_woken`] and whose
+    /// copies are old. They are read at the next.
+    pub(in crate::native) fn woken_late(&mut self) {
+        let keys = self.wake_shown();
+        let old = self.not_as_memory(keys);
+        count(Metric::TextureWokenLate, old.len() as u64);
+        watch(|w| w.dirty.extend(old));
+    }
+}
+
+/// Lists those of `keys` again that are at rest.
+fn wake(w: &mut Watch, mut keys: Vec<usize>) -> Vec<usize> {
+    keys.retain(|key| w.resting.remove(key).map(|l| enter(w, *key, l.entry, l.uploads, l.written)).is_some());
+    count(Metric::TextureWoken, keys.len() as u64);
+    keys
+}
+
 impl Title<Metal> {
     /// To verify: the submission of `lists` has its textures and is about to get its work.
     pub(in crate::native) fn log_old_copies(&self, lists: &Lists) {
@@ -464,7 +550,9 @@ impl Title<Metal> {
                 count(Metric::TextureOldRead, 1);
                 if first {
                     let (age, hot) = (present - copied.1, t.hot_until != 0);
-                    tracing::info!(present, age, hot, uploads = t.uploads, ?programs, "old texture copy read: {}", name(key, t));
+                    // Whether the look at the submission found the copy current: then the title has written since.
+                    let looked = watch(|w| w.seen.get(&key).copied()) == t.last;
+                    tracing::info!(present, age, hot, looked, uploads = t.uploads, ?programs, "old texture copy read: {}", name(key, t));
                 }
             }
         }
@@ -594,6 +682,54 @@ mod tests {
         watch(|w| w.released(keys[1]));
         assert!(!listed(keys[1]));
         watch(|w| w.rewritten.clear());
+    }
+
+    /// A texture that no entry shows any more is not looked at, whatever the title writes there. Once an entry shows it again,
+    /// it is what memory holds before the work of that submission.
+    #[test]
+    fn what_no_entry_shows_rests_until_one_does() {
+        let mut f = CoveredCopies::new();
+        let [a, b] = [0, 0x4000].map(|at| f.place(at, 32));
+        f.title.sync_dirty();
+        let write = |f: &mut CoveredCopies, word| {
+            f.memory[5] = word;
+            content_hash::hash(&f.memory[..f.title.textures[&a].info.size / 4].iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<_>>())
+        };
+        let rest = |f: &mut CoveredCopies| {
+            for _ in 0..8 {
+                f.title.sync_serial += 1;
+                assert_eq!(f.title.let_rest(true), []);
+            }
+            watch(|w| [w.rewritten.contains_key(&a), w.resting.contains_key(&a)])
+        };
+        let last = |f: &CoveredCopies| f.title.textures[&a].last;
+        f.show(a);
+        let first = write(&mut f, 1);
+        watch(|w| w.dirty.insert(a));
+        f.title.sync_dirty();
+        assert_eq!(last(&f), Some(first));
+        watch(|w| list(w, 0, a, &f.title.textures[&a]));
+        assert_eq!(rest(&mut f), [true, false], "an entry shows it");
+
+        f.show(b);
+        assert_eq!(rest(&mut f), [false, true], "the entry shows another");
+        let second = write(&mut f, 2);
+        watch(|w| list(w, 0, a, &f.title.textures[&a]));
+        f.title.load_woken();
+        assert_eq!((last(&f), rest(&mut f)), (Some(first), [false, true]));
+        assert_eq!(f.title.not_as_memory(vec![a, b]), [a]);
+
+        f.show(a);
+        f.title.load_woken();
+        assert_eq!((last(&f), rest(&mut f)), (Some(second), [true, false]));
+        assert_eq!(f.title.not_as_memory(vec![a, b]), []);
+
+        f.show(b);
+        assert_eq!(rest(&mut f), [false, true]);
+        assert_eq!(f.title.let_rest(false), [a], "without the switch none rests");
+        assert_eq!(rest(&mut f), [false, true]);
+        watch(|w| w.released(a));
+        assert!(watch(|w| !w.resting.contains_key(&a)));
     }
 
     /// Textures whose memory the title has taken back stay listed, thousands in a town, and some lie over the border of two

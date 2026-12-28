@@ -3,13 +3,14 @@
 //! frame's colour, depth, motion and output textures, its jitter, motion-vector scale and reset
 //! flag, and an exposure (a 1x1 texture, or MetalFX's own auto exposure).
 //!
-//! Nothing in the frame calls this yet, so the title's picture does not change. The next step
-//! of #745 feeds it from the title's FidelityFX dispatch, behind `BAREMETAL_UPSCALER`.
+//! `gfx::metalfx_upscale` feeds it from the title's FidelityFX dispatch (`BAREMETAL_UPSCALER=9`).
 //!
 //! The checks here are the rules MetalFX states for its textures: each one must have the format
 //! and size the scaler was made for and at least the usage the scaler asks for, and the output
 //! must be private storage. A frame that breaks one is refused with the reason before anything
 //! is encoded. MetalFX does not need the same texture objects every frame, only ones that match.
+//!
+//! [`signed`] is ported from WinMac (sahib453/WinMac, GPL-3.0-or-later), `tools/macos/metal-bridge.sh`.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -62,7 +63,8 @@ pub struct TemporalFrame<'a> {
     pub fence: Option<&'a ProtocolObject<dyn MTLFence>>,
 }
 
-/// A MetalFX temporal scaler and what it was made for.
+/// A MetalFX temporal scaler and what it was made for. A clone is the same scaler.
+#[derive(Clone)]
 pub struct TemporalScaler {
     scaler: Retained<ProtocolObject<dyn MTLFXTemporalScaler>>,
     desc: TemporalDesc,
@@ -73,6 +75,9 @@ impl TemporalScaler {
     /// temporal scaling, a size is 0 or over 16384, the output-to-input scale is outside what the
     /// GPU supports, or MetalFX would not make one for these formats.
     pub fn new(dev: &ProtocolObject<dyn MTLDevice>, desc: TemporalDesc) -> Result<Self, String> {
+        if !signed() {
+            return Err("this process has no valid code signature, which MetalFX needs".into());
+        }
         // SAFETY: class methods taking the device (the scale range: macOS 14.4 and later).
         let (supported, scales) = unsafe {
             (
@@ -191,7 +196,7 @@ impl TemporalScaler {
     }
 
     /// Whether every texture of `frame` is one this scaler takes.
-    fn check(&self, frame: &TemporalFrame<'_>) -> Result<(), String> {
+    pub(crate) fn check(&self, frame: &TemporalFrame<'_>) -> Result<(), String> {
         let d = &self.desc;
         let [color, depth, motion, output] = self.usage();
         fits("colour", d.color, d.input, color, frame.color)?;
@@ -218,6 +223,29 @@ impl TemporalScaler {
         }
         Ok(())
     }
+}
+
+/// Whether macOS holds this process's code signature for valid. Without one the Neural Engine
+/// refuses the scaler's model; WinMac then saw its command buffers take 4 s each and time out,
+/// until macOS ignored all of the process's GPU work.
+fn signed() -> bool {
+    // `<sys/codesign.h>`, which has no public header.
+    const CS_OPS_STATUS: u32 = 0;
+    const CS_VALID: u32 = 1;
+    unsafe extern "C" {
+        fn csops(pid: i32, ops: u32, status: *mut std::ffi::c_void, size: usize) -> i32;
+    }
+    let mut status = 0u32;
+    // SAFETY: macOS writes this process's flags into the four bytes.
+    let asked = unsafe {
+        csops(
+            std::process::id() as i32,
+            CS_OPS_STATUS,
+            (&raw mut status).cast(),
+            size_of_val(&status),
+        )
+    };
+    asked == 0 && status & CS_VALID != 0
 }
 
 /// The largest 2D texture side Metal makes on Apple silicon.

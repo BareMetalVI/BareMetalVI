@@ -747,9 +747,11 @@ fn translate(
                                             {
                                                 let name = format!("compute {name}");
                                                 let second = shaders::second_form(&container, &name, &h);
+                                                let split = shaders::split_forms(&container, &name, &h);
                                                 let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
                                                 kept.push((name, h));
                                                 kept.extend(second);
+                                                kept.extend(split);
                                             } else if h.stage == HwStage::Cs && first_binds.is_some() {
                                                 unbound.lock().unwrap_or_else(|e| e.into_inner()).push(file.clone());
                                             }

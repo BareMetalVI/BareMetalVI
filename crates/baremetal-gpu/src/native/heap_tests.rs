@@ -1328,6 +1328,93 @@ fn a_size_query_of_a_writable_image_reads_its_size() {
     drop(records);
 }
 
+/// The title's copy of a lamp's still shadows, cut to one texel: a store with a 2D array instruction.
+const CS_ARRAY_STORE: &[u32] = &[
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+    0xF40C_0405, 0xFA00_0020, // s_load_dwordx8 s[16:23], s[10:11], 0x20
+    0x7E00_0289, // v_mov_b32 v0, 9
+    0x7E02_0285, // v_mov_b32 v1, 5
+    0x7E04_0280, // v_mov_b32 v2, 0
+    0x7E0C_02F2, // v_mov_b32 v6, 1.0
+    0x7E0E_02F2, // v_mov_b32 v7, 1.0
+    0x7E10_02F2, // v_mov_b32 v8, 1.0
+    0x7E12_02F2, // v_mov_b32 v9, 1.0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF020_1F28, 0x0004_0600, // image_store v[6:9], v[0:2], s[16:23] dmask:0xf dim:2D_ARRAY unorm
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE070_0000, 0x8003_0600, // buffer_store_dword v6, off, s[12:15], 0
+    0xBF81_0000, // s_endpgm
+];
+
+/// `BAREMETAL_LAMP_SHADOWS`: that store reaches a 16-bit depth map of one slice, which the title views
+/// as 2D, and the slice a view of an array begins with; without the switch the array has no twin to store
+/// to (#1154). Whether the map of one slice then gets the store is the chip's choice: an M5 Pro did store it.
+#[test]
+fn an_array_store_reaches_a_lamps_shadow_map() {
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let mut image = uav;
+    image[8] = 8;
+    image[20..23].copy_from_slice(&[8, 4, 1]);
+    let c = crate::pipeline::test_compute_container(CS_ARRAY_STORE, &[uav, image], 7);
+    let cs = shaders::translate(&c).unwrap();
+    // R16_UNORM views (56): 2D of a map of one slice; 2D array from slice 1 of three.
+    for (n, (on, layers, view, slice)) in [
+        (true, 1, [56u32, 4, 0, 0, 0, 0, 0, 0, 0, 0], 0),
+        (true, 3, [56, 5, 0, 1, 2, 0, 0, 0, 0, 0], 1),
+        (false, 1, [56, 4, 0, 0, 0, 0, 0, 0, 0, 0], 0),
+        (false, 3, [56, 5, 0, 1, 2, 0, 0, 0, 0, 0], 1),
+    ].into_iter().enumerate() {
+        let Some(mut t) = title() else { return };
+        t.host.lamp_shadows = on;
+        let f = super::addr_tests::Fixture::new(&t);
+        let records = vec![0u32; 8 * 2];
+        let start = records.as_ptr() as u64;
+        let heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut buffer = [0u32; 16];
+        (buffer[1], buffer[4], buffer[8]) = (1, 64, 1);
+        [buffer[10], buffer[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+        crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &buffer, start);
+        assert!(t.host.mirror(start).unwrap());
+        let dim = if layers > 1 { TexDim::D2Array } else { TexDim::D2 };
+        let desc = TextureDesc { dim, depth_or_layers: layers, render_target: true, ..TextureDesc::d2(Format::D16Unorm, 16, 16) };
+        let tex = t.host.texture(&desc).unwrap();
+        let key = 0x4EA9_0200 + n * 0x100;
+        t.host.register_texture(key, &tex);
+        t.host.register_depth(key, &tex, &desc);
+        crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &view, start + 32);
+        assert!(t.host.mirror(start + 32).unwrap());
+        let Pipe::Compute(pso) = t.compute_pipe(&cs, "array store") else { panic!("{:?}", t.shaders) };
+        let mut l = NativeList::default();
+        // Every slice far away first, as the title clears a map: 0 in the depth texture, then in its twin.
+        l.clear_depth(&tex, 0.0);
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_table(0, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+        assert_eq!(f.get(0x2_0000, 1), [1f32.to_bits()], "the program ran");
+        let Some(twin) = t.host.twin_of(&tex) else {
+            assert!(!on && layers > 1, "only an array has no twin, and only without the switch");
+            continue;
+        };
+        let mut texels = [0u8; 16 * 16 * 2];
+        t.host.backend.read_texture(&twin, 0, slice, &mut texels, 32, 0);
+        let set: Vec<usize> = (0..256).filter(|i| texels[2 * i..2 * i + 2] == [255, 255]).collect();
+        eprintln!("switch {on}, {layers} slices: texels set {set:?}");
+        assert!(!on || set == [5 * 16 + 9], "switch {on}, {layers} slices: {set:?}");
+        drop(records);
+    }
+}
+
 /// [`CS_NULL_TEST`] with no image instruction: the descriptor is only read as data, so its words
 /// come from the heap's view addresses.
 const CS_NULL_TEST_DATA: &[u32] = &[

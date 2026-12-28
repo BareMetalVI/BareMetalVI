@@ -184,6 +184,21 @@ const UNTESTED: [u128; 32] = [
     0x2785_ae44_35d9_9d6f_88d9_884e_b838_cb7f, // ffa3a7645374474b
 ];
 
+/// The programs that bit 1 of `BAREMETAL_SHADER_OPT` lets end their lanes early (#745), by the MD5 of
+/// their code too: they stored the same on an M5 Pro as in step, and ran faster.
+const ENDS_EARLY: [u128; 6] = [
+    0x78d0_6d3c_4a8f_4981_2089_9200_8f26_290d,
+    0xf1d7_8044_bbf3_f095_02b5_4945_5532_d98e,
+    0x0af0_3c3e_4e62_ed51_64d2_bcb1_23bd_6b7d,
+    0xedb0_7731_926f_a20f_96ab_815b_aff9_a946,
+    0xa5e3_c20b_f981_f639_3cfa_8029_64d2_7178,
+    0x27cd_538d_b544_fc72_6b29_2cdf_e55a_5b83,
+];
+
+pub(super) fn ends_early(code: &[u8]) -> bool {
+    ENDS_EARLY.contains(&u128::from_be_bytes(crate::emit::container::md5(code)))
+}
+
 pub(super) fn stays_in_step(code: &[u8]) -> bool {
     let code = u128::from_be_bytes(crate::emit::container::md5(code));
     SLOWER.contains(&code) || TURNS.contains(&code) || UNTESTED.contains(&code)

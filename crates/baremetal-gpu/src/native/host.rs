@@ -320,6 +320,9 @@ mod arena;
 mod held;
 #[path = "frozen.rs"]
 mod frozen;
+#[cfg(target_os = "macos")]
+#[path = "title_upscale.rs"]
+pub(super) mod title_upscale;
 #[path = "arg_plan.rs"]
 pub(super) mod arg_plan;
 #[path = "exact_fences.rs"]
@@ -380,6 +383,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     pub(super) second_forms: RefCell<CacheMap<usize, super::shaders::SecondForm<B>>>,
     /// The title's own walk of a ray program, by its form with ray queries (`Title::own_walk`).
     pub(super) own_walks: RefCell<CacheMap<usize, (Rc<ComputePso<B>>, bool)>>,
+    /// The two programs in place of one, by the address of the one (`split_taps.rs`).
+    pub(super) splits: RefCell<CacheMap<usize, super::split_taps::Split<B>>>,
     #[cfg(target_os = "macos")]
     pub(super) light_layers: RefCell<super::light_layers::Layers<B::RenderPipeline>>,
     /// What the frame under way is made from (`BAREMETAL_PRESENT_INTERPOLATION=scene`).
@@ -467,6 +472,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     structures: RefCell<std::collections::VecDeque<Option<Rc<dyn std::any::Any>>>>,
     twin_fast: super::command_verify::PrepMode,
     twin_bits: super::command_verify::PrepMode,
+    /// `BAREMETAL_LAMP_SHADOWS`: stores to the lamps' shadow maps reach every slice, and lighting reads their depth side.
+    pub(super) lamp_shadows: bool,
     last_pool: PoolHit<B::Buffer>,
     span_mru: RefCell<super::span_mru::SpanMru<B::Buffer>>,
     release_generation: Cell<u64>,
@@ -718,6 +725,8 @@ pub(super) struct Contract<B: GraphicsBackend> {
     null: Option<Rc<Pages<B>>>,
     /// The lock words of 64-bit image atomics under locks ([`NativeHost::lock_words`]).
     locks: Option<Rc<Pages<B>>>,
+    /// The texels' store of a split program, and what its count of differences was last (`split_taps.rs`).
+    taps: Option<(Rc<Pages<B>>, u32)>,
     /// Shared zeroed 32 KiB fallback sampler-words table when a shader reads `t3, space 2`
     /// without a bound sampler heap.
     pub(super) sampler_words: Option<Rc<Pages<B>>>,
@@ -731,6 +740,7 @@ impl<B: GraphicsBackend> Default for Contract<B> {
             pairs: Pairs::default(),
             null: None,
             locks: None,
+            taps: None,
             sampler_words: None,
             heap: None,
         }
@@ -951,6 +961,9 @@ enum Group {
     Upscale(usize),
     #[cfg(target_os = "macos")]
     Structures(usize),
+    /// The dispatch of the title's own upscaler, with `BAREMETAL_FSR4`.
+    #[cfg(target_os = "macos")]
+    TitleUpscale(usize),
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
@@ -962,7 +975,7 @@ impl Group {
     fn span(&self) -> (usize, usize) {
         match *self {
             #[cfg(target_os = "macos")]
-            Group::Ambient(a) | Group::Upscale(a) | Group::Structures(a) => (a, a + 1),
+            Group::Ambient(a) | Group::Upscale(a) | Group::Structures(a) | Group::TitleUpscale(a) => (a, a + 1),
             Group::Clear(a) => (a, a + 1),
             Group::Compute(a, b) | Group::Blit(a, b) | Group::Render(a, b) => (a, b),
         }
@@ -1184,6 +1197,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             backend,
             second_forms: RefCell::default(),
             own_walks: RefCell::default(),
+            splits: RefCell::default(),
             #[cfg(target_os = "macos")]
             light_layers: RefCell::default(),
             frame_inputs: RefCell::default(),
@@ -1266,6 +1280,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             structures: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             twin_bits: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_BITS),
+            lamp_shadows: baremetal_core::switches::LAMP_SHADOWS.on(),
             last_pool: RefCell::default(),
             span_mru: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -1490,7 +1505,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let Res::Texture(texture) = resources.get(&resource)? else { return None };
         if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
-            let desc = twin::plane_view(format, mips, swizzle);
+            let desc = twin::plane_view(format, self.lamp_shadows.then_some((dim, slices)), mips, swizzle);
             return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
         }
         let (Some(format), Some((first, count))) = (format.or_else(|| info_format(resource)), mips) else {
@@ -1561,8 +1576,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             View::Placed(unordered, _, d) => (*unordered, d),
             _ => return None,
         };
-        let (mip, plane) = if unordered { (d[2], d[3]) } else { (d[4], d[6]) };
-        if d[1] != 4 || (mip != 0 && (unordered || !twin::preserve_view())) {
+        // 2D (4) or 2D array (5) views; an array view's plane comes after its slice range.
+        let (mip, plane) = match (d.get(1), unordered) {
+            (Some(4), true) => (d[2], d[3]),
+            (Some(4), false) => (d[4], d[6]),
+            (Some(5), true) if self.lamp_shadows => (*d.get(2)?, *d.get(5)?),
+            (Some(5), false) if self.lamp_shadows => (*d.get(4)?, *d.get(8)?),
+            _ => return None,
+        };
+        if mip != 0 && (unordered || !twin::preserve_view()) {
             return None;
         }
         // Only these view formats can show a plane (the match below), and a view in a depth
@@ -1583,6 +1605,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.register_depth(resource, depth, &desc);
         }
         let desc = self.depths.borrow().get(&resource)?.1;
+        // Lighting finds shadow maps by heap index, where no table names the read, after draws
+        // added to them: it reads the depth side ([`Twin::bindless`]).
+        if self.lamp_shadows && !unordered && desc.format == Format::D16Unorm {
+            return None;
+        }
         let physical = twin::plane_formats(desc.format)?.get(plane as usize)?.0;
         let format = match (physical, requested) {
             (Format::R32Float, Format::R32Float | Format::R32Uint)
@@ -1599,7 +1626,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if !unordered || self.twins.borrow().contains_key(&resource) {
                 return None;
             }
-            let made = match Twin::new(&self.backend, depth, &desc) {
+            let layers = if self.lamp_shadows { desc.depth_or_layers } else { 1 };
+            let made = match Twin::new(&self.backend, depth, &TextureDesc { depth_or_layers: layers, ..desc }) {
                 Ok(t) => {
                     tracing::info!(format = ?desc.format, width = desc.width, height = desc.height, planes = t.planes.len(), mips = desc.mips, layers = desc.depth_or_layers, "a writable twin for a depth texture");
                     Rc::new(t)
@@ -1844,6 +1872,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.clear_lost_wraps(now);
         {
             let mut retired = self.retired_spans.borrow_mut();
+            // Its later slots still showed a buffer replaced amid it.
+            #[cfg(target_os = "macos")]
+            if self.slots.held() {
+                let mark = self.backend.work_mark();
+                retired.iter_mut().rev().take_while(|r| r.0 + 1 >= now).for_each(|r| r.1 = mark);
+            }
             // Marks only grow, so the oldest goes first.
             while retired.front().is_some_and(|&(at, mark, _)| span_may_go(at, mark, now, |m| self.backend.work_done(m))) {
                 retired.pop_front();
@@ -3631,6 +3665,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.unordered.borrow().contains(&key) || self.heaps.borrow().iter().any(|h| h.shows_texture(key))
     }
 
+    /// The textures that an entry shows since the last call and none did before ([`NativeHeap::take_fresh`]).
+    pub(crate) fn take_fresh(&self) -> Vec<usize> { self.heaps.borrow().iter().flat_map(|h| h.take_fresh()).collect() }
+
+    /// No entry shows texture `key` ([`Self::texture_in_use`]): [`Self::take_fresh`] is to tell when one does.
+    pub(crate) fn shown_by_none(&self, key: usize) { self.heaps.borrow().iter().for_each(|h| h.shown_by_none(key)); }
+
     /// For `BAREMETAL_TRACE_STALE`: how many heap entries show a texture, and of those the ones
     /// written for another version of their key than the one registered now (the key was
     /// forgotten, or its texture made again, and nothing wrote the entry since: it still shows
@@ -5129,8 +5169,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // A depth texture: an unordered access view shows a plane of its writable twin
                 // (in the plane's own format, whatever the view's), any other view the texture.
                 let plane = self.twin_plane(resource, tex, &view);
-                if plane.is_some() {
-                    let uses = if matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) { &heap.twin_uavs } else { &heap.twin_srvs };
+                let mut plane_dim = dim;
+                if let Some((_, format)) = &plane {
+                    let unordered = matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..));
+                    if self.lamp_shadows && unordered {
+                        plane_dim = twin::plane_dim(*format, dim);
+                        #[cfg(target_os = "macos")]
+                        if plane_dim == Some(ViewDim::D2Array) {
+                            baremetal_metal::frame_time::count(Metric::LampArrays, 1);
+                        }
+                    }
+                    let uses = if unordered { &heap.twin_uavs } else { &heap.twin_srvs };
                     uses.borrow_mut().insert(index, resource);
                     heap.mark_slot_has_view(index);
                 } else if self.depths.borrow().contains_key(&resource) {
@@ -5147,7 +5196,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match (mips, format) {
                     _ if plane.is_some() => {
                         let (texture, format) = plane.as_ref().expect("a plane");
-                        let v = self.backend.create_texture_view(texture, &twin::plane_view(*format, mips, swizzle))?;
+                        let v = self.backend.create_texture_view(texture, &twin::plane_view(*format, self.lamp_shadows.then_some((plane_dim, slices)), mips, swizzle))?;
                         self.backend.write_texture(&heap.heap, index, &v, if twin::preserve_view() { min_lod } else { 0.0 });
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
@@ -6364,6 +6413,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(c.locks.clone().expect("made above"))
     }
 
+    /// Makes room for a split program's texels, and tells how many pixels its check has counted since last.
+    pub(super) fn taps_store(&self, bytes: usize) -> Result<u32, String> {
+        let mut c = self.contract.borrow_mut();
+        if c.taps.as_ref().is_none_or(|(store, _)| store.byte_len() < bytes) {
+            // Running work keeps the old one through its command buffer.
+            c.taps = Some((Rc::new(Pages::new(&self.backend, bytes)?), 0));
+        }
+        let (store, last) = c.taps.as_mut().expect("made above");
+        // SAFETY: the store's first dword, aligned; the GPU adds to it whenever it likes.
+        let now = unsafe { store.ptr().cast::<u32>().read_volatile() };
+        Ok(now.wrapping_sub(std::mem::replace(last, now)))
+    }
+
+    /// What the programs of a split one are given last ([`Binding::split_taps`]): the store's address.
+    fn taps_store_args(&self, p: &mut Prep<B>, bufs: &mut Vec<Rc<B::Buffer>>) -> Result<(), String> {
+        let c = self.contract.borrow();
+        let (store, _) = c.taps.as_ref().ok_or("a split program without its store")?;
+        bufs.push(store.buf.clone());
+        p.untracked_resources = true;
+        p.root = std::mem::take(&mut p.root).address(self.backend.gpu_address(&store.buf, store.ptr()));
+        Ok(())
+    }
+
     /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
     fn lock_word_args(&self, p: &mut Prep<B>, bufs: &mut Vec<Rc<B::Buffer>>) -> Result<(), String> {
         let locks = self.lock_words()?;
@@ -7279,6 +7351,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some(t) = &target {
                 need(t, twin::DEPTH, true);
             }
+            if self.lamp_shadows && binding.is_some_and(Binding::reads_any_texture) {
+                for t in twins.values().flatten().filter(|t| t.bindless() && t.newer.get() == twin::TWIN) {
+                    need(t, twin::DEPTH, false);
+                }
+            }
             for (slot, r) in root.into_iter().flatten().enumerate() {
                 let Some(Root::Table(h, at)) = r else { continue };
                 if h.kind != HeapKind::Resource {
@@ -7335,6 +7412,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut last_tex: (usize, Option<Rc<Twin<B>>>) = (0, None);
         // The twins newer than their depth texture: without one, reading a depth side needs no copy.
         let ahead = Cell::new(twins.values().flatten().filter(|t| t.newer.get() == twin::TWIN).count());
+        // Of them the lamps' maps, for shaders that find them by heap index: once these are copied, the
+        // draws after it search nothing, though other twins stay newer.
+        let is_lamp = |t: &Twin<B>| self.lamp_shadows && t.bindless();
+        let lamps_ahead = Cell::new(twins.values().flatten().filter(|t| is_lamp(t) && t.newer.get() == twin::TWIN).count());
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
             let mut need = |t: &Rc<Twin<B>>, side: u8, writes: bool| {
@@ -7346,6 +7427,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     t.newer.set(side);
                 }
                 ahead.set(ahead.get() + usize::from(t.newer.get() == twin::TWIN) - usize::from(was == twin::TWIN));
+                if is_lamp(t) {
+                    lamps_ahead.set(lamps_ahead.get() + usize::from(t.newer.get() == twin::TWIN) - usize::from(was == twin::TWIN));
+                }
             };
             let mut of_tex = |t: &Rc<B::Texture>| -> Option<Rc<Twin<B>>> {
                 let ptr = Rc::as_ptr(t) as usize;
@@ -7405,6 +7489,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let target = target.and_then(of_tex);
             if let Some(t) = &target {
                 need(t, twin::DEPTH, true);
+            }
+            if lamps_ahead.get() > 0 && binding.is_some_and(Binding::reads_any_texture) {
+                for t in twins.values().flatten().filter(|t| t.bindless() && t.newer.get() == twin::TWIN) {
+                    need(t, twin::DEPTH, false);
+                }
+                // Two keys of one texture counted twice.
+                lamps_ahead.set(0);
             }
             for (slot, r) in root.into_iter().flatten().enumerate() {
                 let Some(Root::Table(h, at)) = r else { continue };
@@ -7510,6 +7601,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// `BAREMETAL_TRACE_TWIN=1`: each copy, and the kind of command it is for.
     fn trace_twin_copies(&self, k: usize, c: &Cmd<B>, out: &[TwinCopy<B>]) {
+        #[cfg(target_os = "macos")]
+        baremetal_metal::frame_time::count(Metric::LampCopies, out.iter().filter(|(t, ..)| t.bindless()).count() as u64);
         if env_set!("BAREMETAL_TRACE_TWIN") {
             let kind = match c {
                 Cmd::Dispatch { .. } => "dispatch",
@@ -7674,6 +7767,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if b.atomic_locks {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
+                    }
+                    if b.split_taps != 0 {
+                        self.taps_store_args(p, bufs)?;
                     }
                     if self.backend.reads_dispatch_ranges() {
                         let bh = p.heap.clone().or_else(|| heaps.0.clone());
@@ -8225,12 +8321,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let build = Timer::new(Metric::Build);
         {
             let mut i = 0;
+            #[cfg(target_os = "macos")]
+            for k in if title_upscale::on() { 0..cmds.len() } else { 0..0 } {
+                if title_upscale::is(cmds[k]) {
+                    arena.prep.cut[k] = true;
+                    if let Some(next) = arena.prep.cut.get_mut(k + 1) {
+                        *next = true;
+                    }
+                }
+            }
             while i < cmds.len() {
                 let mut j = i + 1;
                 while j < cmds.len() && !arena.prep.cut[j] && same(cmds[i], cmds[j]) {
                     j += 1;
                 }
                 arena.prep.groups.push(match cmds[i] {
+                    #[cfg(target_os = "macos")]
+                    cmd if title_upscale::is(cmd) => Group::TitleUpscale(i),
                     Cmd::Dispatch { .. } => Group::Compute(i, j),
                     Cmd::Copy { .. }
                     | Cmd::Fill { .. }
@@ -8917,6 +9024,49 @@ mod tests {
         // As without `BAREMETAL_TWIN_BITS`, with it, and in the other phase of a run started with it.
         for (launch, now) in [(PrepMode::Off, PrepMode::Off), (PrepMode::On, PrepMode::On), (PrepMode::On, PrepMode::Off)] {
             twin_copies_match(launch, now);
+        }
+    }
+
+    /// Lighting that finds a shadow map by heap index gets what a compute copy wrote to it, though no
+    /// table names the map; a shader without such reads makes no copy.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_read_by_heap_index_brings_a_written_shadow_map_up_to_date() {
+        let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
+        let desc = TextureDesc::d2(Format::D16Unorm, 16, 16);
+        let depth = h.texture(&desc).unwrap();
+        let twin = Rc::new(Twin::new(&h.backend, &depth, &desc).unwrap());
+        h.twins.borrow_mut().insert(101, Some(twin.clone()));
+        let dispatch = |unbounded| {
+            let mut binding = Binding::default();
+            binding.heap_access.unbounded = unbounded;
+            Cmd::Dispatch {
+                pso: Rc::new(ComputePso { pso: (), threads: [1, 1, 1], binding: Some(binding) }),
+                root: Vec::new(),
+                heaps: (None, None),
+                groups: [1, 1, 1],
+                threads: [u32::MAX; 3],
+                indirect: None,
+                count: None,
+                records: (0, 1),
+            }
+        };
+        let (table, index) = (dispatch(false), dispatch(true));
+        h.lamp_shadows = true;
+        for mode in [PrepMode::Off, PrepMode::On] {
+            h.twin_fast = mode;
+            twin.newer.set(twin::TWIN);
+            let mut cut = vec![false; 3];
+            let pre = h.twin_copies_before(&[&table, &index, &index], &mut cut);
+            assert_eq!(cut, [false, true, false]);
+            assert!(pre[1].len() == 1 && pre[1][0].1, "one copy, to the depth side");
+            assert!(h.twin_copies_before(&[&index], &mut [false]).iter().all(Vec::is_empty), "not written since");
+        }
+        h.lamp_shadows = false;
+        for mode in [PrepMode::Off, PrepMode::On] {
+            h.twin_fast = mode;
+            twin.newer.set(twin::TWIN);
+            assert!(h.twin_copies_before(&[&index], &mut [false]).iter().all(Vec::is_empty), "without the switch");
         }
     }
 

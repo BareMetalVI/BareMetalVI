@@ -70,6 +70,8 @@ impl Check {
         host.cover_again_next();
         let covered = host.clean_tables.covered(|| host.batch_dependencies());
         #[cfg(target_os = "macos")]
+        let covered = covered || host.hold_cover();
+        #[cfg(target_os = "macos")]
         let covered = covered || host.keep_cover();
         #[cfg(target_os = "macos")]
         let covered = covered || host.cover_again(&mut time);
@@ -78,6 +80,8 @@ impl Check {
             if host.slots.mode == PrepMode::Verify { host.verify_covered(root, binding); }
             #[cfg(target_os = "macos")]
             host.cover_again_used(root, binding);
+            #[cfg(target_os = "macos")]
+            host.verify_held(root, binding);
             #[cfg(target_os = "macos")]
             if let Some(late) = &mut self.late { late.covered(host, binding); }
             return;

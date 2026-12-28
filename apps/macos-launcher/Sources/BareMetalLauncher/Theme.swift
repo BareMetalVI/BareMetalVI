@@ -134,7 +134,7 @@ extension EnvironmentValues {
 }
 
 /// Calm, static backdrop for the launcher stage: either a vertical top-to-bottom theme gradient
-/// or a game splash / custom picture framed with top-to-bottom readability scrims. Zero per-frame
+/// or a custom picture framed with top-to-bottom readability scrims. Zero per-frame
 /// timers or idle GPU cost.
 struct SceneBackground: View {
     var theme: Theme

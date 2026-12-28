@@ -257,6 +257,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "baremetal-setup"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "memchr",
+ "tempfile",
+]
+
+[[package]]
 name = "baremetal-shader"
 version = "0.1.0"
 dependencies = [

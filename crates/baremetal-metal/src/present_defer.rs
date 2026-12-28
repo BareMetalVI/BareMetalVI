@@ -83,16 +83,16 @@ impl OnScreen {
     }
 }
 
-/// Two textures of [`Spares`], which go back there when dropped.
+/// The textures of a pair from [`Spares`], which go back there when dropped.
 pub(crate) struct Spare {
-    /// For the generated picture and for the real one.
-    pub(crate) pictures: [Tex; 2],
-    back: Sender<[Tex; 2]>,
+    /// For the generated pictures and, the last, for the real one.
+    pub(crate) pictures: Vec<Tex>,
+    back: Sender<Vec<Tex>>,
 }
 
 impl Drop for Spare {
     fn drop(&mut self) {
-        let _ = self.back.send(self.pictures.clone());
+        let _ = self.back.send(std::mem::take(&mut self.pictures));
     }
 }
 
@@ -101,8 +101,8 @@ pub(crate) struct Pair {
     pub(crate) spare: Spare,
     /// The number of the real frame, from 1.
     pub(crate) frame: u64,
-    /// Whether there is a generated picture.
-    pub(crate) generated: bool,
+    /// How many generated pictures there are.
+    pub(crate) made: usize,
     /// The colour mode of the drawables (HDR or not).
     pub(crate) hdr: bool,
     /// The present copy pipeline for the drawables' format, without blending.
@@ -120,7 +120,7 @@ unsafe impl Send for Pair {}
 unsafe impl Sync for Pair {}
 
 /// `BAREMETAL_DUMP_SHOWN`: the folder where the pictures are saved as they come on screen,
-/// `<frame>.created.ppm` and `<frame>.real.ppm`, while it holds a file called `on`. In `scene` the
+/// `<frame>.created.ppm` (the second and third `created2` and `created3`) and `<frame>.real.ppm`, while it holds a file called `on`. In `scene` the
 /// title's depth and motion of the frame lie beside them, `<frame>.depth.bin` and `.motion.bin`.
 pub(crate) fn dump_shown() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -135,19 +135,19 @@ pub(crate) fn dump_shown() -> Option<&'static Path> {
 
 impl Pair {
     /// Puts one of the pictures on `drawable` (any size: the copy samples it) and presents it at
-    /// once: the generated one, which is to stand for `stands`, or the real one (`None`). Without a
-    /// drawable it is not shown.
+    /// once: the generated one of this place among them, which is to stand for so long, or the real one
+    /// (`None`). Without a drawable it is not shown.
     pub(crate) fn show(
         self: &Arc<Self>,
         drawable: Option<&ProtocolObject<dyn CAMetalDrawable>>,
-        stands: Option<Duration>,
+        made: Option<(usize, Duration)>,
     ) {
         let drawn = objc2::rc::autoreleasepool(|_| {
-            drawable.and_then(|drawable| self.draw(drawable, stands))
+            drawable.and_then(|drawable| self.draw(drawable, made))
         });
         if drawn.is_none() {
             tracing::warn!("present interpolation: a picture was not shown");
-        } else if stands.is_some() {
+        } else if made.is_some() {
             count(Metric::InterpShown, 1);
             SHOWN.fetch_add(1, Relaxed);
             self.screen.shown.fetch_add(1, Relaxed);
@@ -157,7 +157,7 @@ impl Pair {
     fn draw(
         self: &Arc<Self>,
         drawable: &ProtocolObject<dyn CAMetalDrawable>,
-        stands: Option<Duration>,
+        made: Option<(usize, Duration)>,
     ) -> Option<()> {
         let cb = self.queue.commandBuffer()?;
         let pass = MTLRenderPassDescriptor::new();
@@ -168,13 +168,16 @@ impl Pair {
         a.setStoreAction(MTLStoreAction::Store);
         let e = cb.renderCommandEncoderWithDescriptor(&pass)?;
         e.setRenderPipelineState(&self.pipeline);
-        let picture = &self.spare.pictures[usize::from(stands.is_none())];
+        let picture = match made {
+            Some((n, _)) => self.spare.pictures.get(n)?,
+            None => self.spare.pictures.last()?,
+        };
         // SAFETY: slot 0 of the fragment stage takes the source texture.
         unsafe { e.setFragmentTexture_atIndex(Some(picture), 0) };
         // SAFETY: three vertices, no buffers.
         unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
         e.endEncoding();
-        let generated = stands.map(|stands| (self.called, stands.as_secs_f64()));
+        let generated = made.map(|(_, stands)| (self.called, stands.as_secs_f64()));
         let shown = move |e: &Mutex<Evenness>, at| {
             e.lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -215,7 +218,12 @@ impl Pair {
             }
         });
         if let Some(dir) = saved {
-            let name = if stands.is_some() { "created" } else { "real" };
+            let name = match made {
+                Some((0, _)) => "created",
+                Some((1, _)) => "created2",
+                Some(_) => "created3",
+                None => "real",
+            };
             dump(
                 &cb,
                 &[(name, &**picture)],
@@ -230,9 +238,9 @@ impl Pair {
 /// The textures the pairs are drawn into, the channel they come back through, and the queue of the
 /// copies.
 pub(crate) struct Spares {
-    back: Sender<[Tex; 2]>,
-    returned: Receiver<[Tex; 2]>,
-    free: Vec<[Tex; 2]>,
+    back: Sender<Vec<Tex>>,
+    returned: Receiver<Vec<Tex>>,
+    free: Vec<Vec<Tex>>,
     /// Made and not dropped (free, or out in a pair).
     made: usize,
     queue: Option<CommandQueue>,
@@ -252,18 +260,21 @@ impl Default for Spares {
 }
 
 impl Spares {
-    /// Two textures of this size and format (render targets, readable), or `None` when [`SPARES`]
+    /// `many` textures of this size and format (render targets, readable), or `None` when [`SPARES`]
     /// pairs are out. Returned ones of another size or format are dropped.
     pub(crate) fn take(
         &mut self,
         dev: &ProtocolObject<dyn MTLDevice>,
         [w, h]: [usize; 2],
         format: MTLPixelFormat,
+        many: usize,
     ) -> Option<Spare> {
         self.free.extend(self.returned.try_iter());
         let before = self.free.len();
         self.free
-            .retain(|[t, _]| t.width() == w && t.height() == h && t.pixelFormat() == format);
+            .retain(|p| p.len() == many && p.iter().all(|t| {
+                t.width() == w && t.height() == h && t.pixelFormat() == format
+            }));
         self.made -= before - self.free.len();
         let pictures = match self.free.pop() {
             Some(pictures) => pictures,
@@ -275,13 +286,11 @@ impl Spares {
                         format, w, h, false,
                     )
                 };
-                // Shared: `read_last` (the frame dump) reads the real picture back from it.
+                // Shared: `read_last` (the frame dump) reads the real picture back from it. Private ones are drawn
+                // and read no faster (`what_the_last_draws_cost`).
                 td.setStorageMode(MTLStorageMode::Shared);
                 td.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-                let pictures = [
-                    dev.newTextureWithDescriptor(&td)?,
-                    dev.newTextureWithDescriptor(&td)?,
-                ];
+                let pictures = (0..many).map(|_| dev.newTextureWithDescriptor(&td)).collect::<Option<_>>()?;
                 self.made += 1;
                 pictures
             }

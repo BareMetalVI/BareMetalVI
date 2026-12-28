@@ -2036,7 +2036,7 @@ mod tests {
         let args = [name.as_ptr() as u64, val.as_ptr() as u64, 7u64];
         let mut out = [0u16; 32];
         let n = __stdio_common_vswprintf(
-            format::PRINTF_STANDARD_SNPRINTF_BEHAVIOR,
+            format::PRINTF_STANDARD_SNPRINTF_BEHAVIOR | format::PRINTF_LEGACY_WIDE_SPECIFIERS,
             out.as_mut_ptr(),
             32,
             fmt.as_ptr(),

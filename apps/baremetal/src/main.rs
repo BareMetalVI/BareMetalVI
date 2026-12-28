@@ -349,10 +349,21 @@ fn old_switch_names() {
     }
 }
 
+/// The FSR 4 runtime (`baremetal_metal::fsr4`) is not to start a compiler nor show its panel in here.
+fn quiet_fsr4() {
+    for name in ["FSR4_COMPILE", "FSR4_PANEL"] {
+        if std::env::var_os(name).is_none() {
+            // SAFETY: in `main`, before any other thread starts.
+            unsafe { std::env::set_var(name, "0") };
+        }
+    }
+}
+
 fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     baremetal_gpu::follow_malloc();
     old_switch_names();
+    quiet_fsr4();
     baremetal_core::logging::init("info");
     #[cfg(target_os = "macos")]
     baremetal_gpu::flush_malloc();

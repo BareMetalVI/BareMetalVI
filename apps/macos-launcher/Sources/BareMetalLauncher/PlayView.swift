@@ -40,7 +40,7 @@ struct GeneralView: View {
                 SettingsSection("Run options", padding: 12) {
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle("Keep the game folder read-only during the run", isOn: $settings.data.protectGameFolder)
-                            .help("Runs the script under sandbox-exec with writes to the game folder denied.")
+                            .help("Nothing the run starts may write to the game folder.")
                         HStack(spacing: 8) {
                             Toggle("Screenshot the game window every", isOn: $settings.data.captureWindow)
                             Stepper(value: $settings.data.captureEvery, in: 5...120, step: 5) {
@@ -88,10 +88,6 @@ struct GeneralView: View {
                         }
 
                         switch settings.data.backgroundStyle {
-                        case .gameSplash:
-                            Text("Uses xbs_splash.png from the game folder, or the theme gradient when unavailable.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         case .gradient:
                             Text("Uses the active theme's vertical gradient.")
                                 .font(.caption)

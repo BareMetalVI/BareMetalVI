@@ -27,9 +27,9 @@ Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
 `BAREMETAL_CROWD_DENSITY`, `BAREMETAL_TRAFFIC_DENSITY`, `BAREMETAL_TITLE_ASYNC`,
 `BAREMETAL_SUN_SHADOW_CHECKER`,
 `BAREMETAL_PLACED_LET_GO`, `BAREMETAL_LOADED_BATCH`, `BAREMETAL_KEEP_COVER_LOCAL`, `BAREMETAL_COVER_AGAIN`, `BAREMETAL_TEXTURE_HASH_REUSE`,
-`BAREMETAL_TEXTURE_SPLIT`, `BAREMETAL_PLACED_INDEX`,
+`BAREMETAL_TEXTURE_SPLIT`, `BAREMETAL_PLACED_INDEX`, `BAREMETAL_KEY_LISTS`,
 `BAREMETAL_FRAME_PACE_TARGET`, `BAREMETAL_PRESENT_INTERPOLATION`, `BAREMETAL_WRITTEN_BEFORE_SYNC`, `BAREMETAL_DISPLAY_SYNC`,
-`BAREMETAL_RESIDENCY_DEAD_LIST`, `BAREMETAL_PRESENT_BESIDE`, `BAREMETAL_PRESENT_LOWER_EDGE`, and `BAREMETAL_PRESENT_ROAD_EDGE`. Started helpers wait idle while off.
+`BAREMETAL_RESIDENCY_DEAD_LIST`, `BAREMETAL_PRESENT_BESIDE`, `BAREMETAL_PRESENT_LOWER_EDGE`, `BAREMETAL_PRESENT_INTERPOLATION_FACTOR` (`1` is the value of the launch, `0` is `2`), `BAREMETAL_PRESENT_MADE_SIZE` (`1` is the value of the launch, `0` is `100`), and `BAREMETAL_PRESENT_ROAD_EDGE`. Started helpers wait idle while off.
 `BAREMETAL_COMPUTE_BARRIER_AFTER=1` here turns on the list given at launch, or the
 default one.
 `BAREMETAL_SYNC_NAMED_OFFLOCK` must also be set at launch: the buffer registry its
@@ -87,7 +87,11 @@ real picture was drawn on its drawable. The first two frames of a phase with `1`
 `BAREMETAL_DISPLAY_SYNC` must be `1` at launch. The `display sync:` lines say in both phases on which refreshes
 the pictures came up; a line ends with the phase. `BAREMETAL_PRESENT_LOWER_EDGE` must be `1` at launch too:
 `interp_edge_px` on the `frame time:` line counts the pixels it changed, and `interp_gpu` has its price.
-The same goes for `BAREMETAL_PRESENT_ROAD_EDGE` with `interp_road_px`; where both are `1` it is the one drawn.
+The same goes for `BAREMETAL_PRESENT_ROAD_EDGE` with `interp_road_px`; where both are `1` it is the one drawn. Both work on
+MetalFX's pictures alone (`BAREMETAL_PRESENT_MORE_METALFX=1`).
+`BAREMETAL_PRESENT_INTERPOLATION_FACTOR` must be `3` or `4` at launch: in a schedule `1` is that and `0` is `2`. `interp_more`
+counts the pictures made beside the one halfway (by the title's motion, or with `BAREMETAL_PRESENT_MORE_METALFX=1` by MetalFX), `interp_shown` all that were shown. `BAREMETAL_PRESENT_MADE_SIZE` must be
+under `100` at launch; `interp_smaller` counts its frames, `interp_gpu` has its gain. The first four frames of its phases show no made picture.
 `BAREMETAL_PRESENT_BESIDE` takes `0` to `2` in turns and works from `0` at launch too: `interp_beside` counts the pictures
 made from a copy of the title's depth (`1`) or on a queue of their own (`2`), `interp_waits` those made the usual way all the
 same, `interp_held` our command buffers on the title's queue that found the last made picture not done. `interp_shared` is

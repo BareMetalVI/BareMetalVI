@@ -2245,7 +2245,6 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
                 }
             }
         }
-        t.log_old_copies(lists);
         // Resolve list-local render targets and clears first so newly created targets are
         // realized before `gpu_written` marks them GPU-owned.
         let segments = {
@@ -2271,6 +2270,8 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         if unlocked && super::textures::load_before_write() {
             t.load_before_gpu_writes();
         }
+        t.load_woken();
+        t.log_old_copies(lists);
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
         let _ = t.ensure_queue(queue as usize);
@@ -2279,6 +2280,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         } else {
             t.submit(queue as usize, segments);
         }
+        t.woken_late();
         t.count_late(asked);
         t.log_dispatches();
         t.finish_submission_names(named);
@@ -6122,7 +6124,19 @@ fn with_compute_dispatch(
                     record(t, l, Pipe::Compute(other), lookup_started);
                     l.list.barrier();
                 }
-                Pipe::Compute(pso)
+                let split = matches!(kind, ComputeDispatch::Groups).then(|| t.host.split(&pso, l.list.compute_args())).flatten();
+                Pipe::Compute(match split {
+                    Some((work, [x, y, z], read)) => {
+                        // In the title's order: behind what it waited for, and the program behind this.
+                        l.list.set_compute_pipeline(&work);
+                        if let Err(e) = l.list.dispatch(x, y, z) {
+                            tracing::warn!(error = %e, "dispatch over the texels");
+                        }
+                        l.list.barrier();
+                        read
+                    }
+                    None => pso,
+                })
             }
             refused => refused,
         };

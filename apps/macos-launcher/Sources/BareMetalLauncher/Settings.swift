@@ -27,14 +27,12 @@ enum ConsoleModel: String {
 }
 
 enum BackdropStyle: String, Codable, CaseIterable, Identifiable {
-    case gameSplash = "game-splash"
     case gradient = "gradient"
     case custom = "custom"
 
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .gameSplash: "Game splash"
         case .gradient: "Theme gradient"
         case .custom: "Custom picture"
         }
@@ -44,6 +42,8 @@ enum BackdropStyle: String, Codable, CaseIterable, Identifiable {
 /// What the tester chose; saved as JSON in the launcher's folder.
 struct SettingsData: Codable {
     var gameFolder: String?
+    /// The guided setup: nil never begun, false begun, true done or left.
+    var setupFinished: Bool?
     var repository: String?
     var worktreeRoot: String?
     var selectedBuild: String?
@@ -65,8 +65,8 @@ struct SettingsData: Codable {
     var userPresets: [SwitchSet] = []
     /// "neonSunset" (the default), "oceanDrive" or "midnightChrome".
     var theme = "neonSunset"
-    /// Home backdrop source: game splash (`xbs_splash.png`), theme gradient, or custom picture.
-    var backgroundStyle: BackdropStyle = .gameSplash
+    /// Home backdrop source: theme gradient or custom picture. Never a picture of the game.
+    var backgroundStyle: BackdropStyle = .gradient
     /// A custom picture of the tester's choosing when `backgroundStyle == .custom`.
     var backgroundImage: String?
 
@@ -81,6 +81,7 @@ struct SettingsData: Codable {
         let old = try decoder.container(keyedBy: LegacyKeys.self)
         let d = SettingsData()
         gameFolder = try c.decodeIfPresent(String.self, forKey: .gameFolder)
+        setupFinished = try c.decodeIfPresent(Bool.self, forKey: .setupFinished)
         repository = try c.decodeIfPresent(String.self, forKey: .repository)
         worktreeRoot = try c.decodeIfPresent(String.self, forKey: .worktreeRoot)
         selectedBuild = try c.decodeIfPresent(String.self, forKey: .selectedBuild)
@@ -101,6 +102,8 @@ struct SettingsData: Codable {
         cacheDirectory = try c.decodeIfPresent(String.self, forKey: .cacheDirectory)
         preset = (try? c.decodeIfPresent(Preset.self, forKey: .preset)) ?? nil
         picks = (try? c.decodeIfPresent([Choice.ID: String].self, forKey: .picks)) ?? [:]
+        // Launchers up to 0.2.1 had 1440p with a smaller inner size.
+        if picks[.sharpness] == "2560x1440@0.6667" { picks[.sharpness] = "2560x1440@0.75" }
         switchValues = try c.decodeIfPresent([String: String].self, forKey: .switchValues) ?? [:]
         userPresets = (try? c.decodeIfPresent([SwitchSet].self, forKey: .userPresets)) ?? []
         // Launchers up to 0.1.1. Their quality, ray tracing and memory settings are out of date and stay behind.
@@ -114,7 +117,7 @@ struct SettingsData: Codable {
         }
         theme = try c.decodeIfPresent(String.self, forKey: .theme) ?? d.theme
         backgroundImage = try c.decodeIfPresent(String.self, forKey: .backgroundImage)
-        if let decodedStyle = try c.decodeIfPresent(BackdropStyle.self, forKey: .backgroundStyle) {
+        if let decodedStyle = try? c.decodeIfPresent(BackdropStyle.self, forKey: .backgroundStyle) {
             backgroundStyle = decodedStyle
         } else {
             backgroundStyle = backgroundImage != nil ? .custom : d.backgroundStyle
@@ -186,7 +189,7 @@ final class SettingsStore {
 
     var repository: URL {
         data.repository.map { URL(fileURLWithPath: $0) }
-            ?? (Shell.isRepository(Shell.builtFromRepository) ? Shell.builtFromRepository : Shell.ownRepository)
+            ?? Shell.builtFromRepository ?? Shell.ownRepository
     }
     var worktreeRoot: URL {
         data.worktreeRoot.map { URL(fileURLWithPath: $0) } ?? Shell.supportDirectory.appendingPathComponent("worktrees")

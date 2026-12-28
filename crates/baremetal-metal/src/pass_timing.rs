@@ -210,7 +210,7 @@ pub(crate) struct PassTiming {
 }
 
 /// Two clocks read together: CPU in nanoseconds, GPU in its ticks.
-fn clocks(dev: &ProtocolObject<dyn MTLDevice>) -> (u64, u64) {
+pub(crate) fn clocks(dev: &ProtocolObject<dyn MTLDevice>) -> (u64, u64) {
     let (mut cpu, mut gpu) = (0u64, 0u64);
     // SAFETY: both pointers are valid for one write each.
     unsafe {
@@ -254,7 +254,7 @@ impl PassTiming {
     }
 
     /// The counters both need, if the device can sample them at stage boundaries.
-    fn timestamps(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Retained<ProtocolObject<dyn MTLCounterSet>>> {
+    pub(crate) fn timestamps(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Retained<ProtocolObject<dyn MTLCounterSet>>> {
         if !dev.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary) {
             tracing::warn!("pass timing: this GPU samples no counters at stage boundaries; nothing is timed");
             return None;

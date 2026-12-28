@@ -2,13 +2,18 @@ import Foundation
 
 /// Paths and environment shared by every command the launcher starts.
 enum Shell {
-    /// The repository this launcher was built from: Sources/BareMetalLauncher/Shell.swift sits
-    /// four folders below the root. Only a default; Builds lets the tester pick another clone.
-    static let builtFromRepository: URL = {
-        var url = URL(fileURLWithPath: #filePath)
-        for _ in 0..<5 { url.deleteLastPathComponent() }
-        return url
-    }()
+    /// The repository this launcher runs in: nil for a downloaded or moved app. Only a default; Builds lets the tester
+    /// pick another clone. Not from #filePath, which would put the builder's home folder into the app.
+    static let builtFromRepository = repository(around: Bundle.main.bundleURL)
+
+    static func repository(around app: URL) -> URL? {
+        var url = app.standardizedFileURL
+        while url.path != "/" {
+            if isRepository(url), FileManager.default.fileExists(atPath: url.appendingPathComponent("apps/macos-launcher/Package.swift").path) { return url }
+            url.deleteLastPathComponent()
+        }
+        return nil
+    }
 
     static let projectAddress = "https://github.com/BareMetalVI/BareMetalVI.git"
 

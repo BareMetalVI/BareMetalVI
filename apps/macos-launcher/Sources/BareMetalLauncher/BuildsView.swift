@@ -17,6 +17,7 @@ struct BuildsView: View {
         let store = model.builds
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                SettingsSection("Main or Beta") { VersionPicker() }
                 SettingsSection("Source") {
                     PathRow(
                         title: "Repository",
@@ -234,7 +235,6 @@ struct BuildsView: View {
                 HStack(spacing: 6) {
                     Button("Use", systemImage: "checkmark.circle") {
                         model.settings.data.selectedBuild = build.id
-                        model.settingsPage = nil
                     }
                     .labelStyle(.iconOnly)
                     .help("Use this build")

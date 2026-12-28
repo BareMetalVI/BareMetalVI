@@ -1158,8 +1158,7 @@ fn a_pixel_program_reads_a_zero_line_stipple_coordinate_on_a_triangle() {
 
 /// Over a perspective triangle whose corners have `w = 1, 2, 4` at NDC `(-1, -1)`, `(3, -1)`,
 /// `(-1, 3)`, pull-model barycentrics (`SPI_PS_INPUT_ENA` bit 3) read `<I / W, J / W, 1 / W>` even
-/// when `SV_Position` was not otherwise enabled, and `POS_W_FLOAT` (bit 11) supplies `1 / W` so a
-/// console pixel shader's `v_rcp_f32` recovers `W` (#557).
+/// when `SV_Position` was not otherwise enabled, and `POS_W_FLOAT` (bit 11) supplies `W` (#1175).
 #[test]
 fn pull_model_barycentrics_and_pixel_pos_w_match_perspective_weights() {
     let mut ms_words = TRIANGLE.to_vec();
@@ -1195,9 +1194,8 @@ fn pull_model_barycentrics_and_pixel_pos_w_match_perspective_weights() {
         (
             (1u32 << 3) | (1u32 << 11),
             vec![
-                0x7E06_5503u32, // v_rcp_f32 v3, v3 (recover W from POS_W_FLOAT)
-                0xF800_180F,
-                0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+                0xF800_180Fu32,
+                0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm (v3 is POS_W_FLOAT)
                 0xBF81_0000,
             ],
         ),

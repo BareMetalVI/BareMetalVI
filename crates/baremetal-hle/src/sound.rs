@@ -23,6 +23,62 @@ impl Count {
     }
 }
 
+/// Full scale is 1. A block over this, or one with a NaN, is no sound and must not reach the title's mix. The number is a
+/// guess (issue #26) between the two: Opus decoders go up to 1.5 and the reverb to 0.02 (`opus_peak` and `dsp_peak` in the
+/// log), so even an explosion has room.
+const SANE: f32 = 4.0;
+
+/// What one kind of source gave: names the source of a noise in the log.
+pub struct Source {
+    /// The bits of the loudest sample's size above the number of its stream. A NaN counts as louder than all others.
+    peak: AtomicU64,
+    /// Blocks over `SANE` or with a NaN.
+    wild: Count,
+}
+
+impl Source {
+    const fn new() -> Source {
+        Source {
+            peak: AtomicU64::new(0),
+            wild: Count(AtomicU64::new(0)),
+        }
+    }
+
+    /// Notes a block of `stream` and returns its peak.
+    pub fn heard(&self, stream: u32, block: &[f32]) -> f32 {
+        let bits = block
+            .iter()
+            .map(|s| s.to_bits() & 0x7FFF_FFFF)
+            .max()
+            .unwrap_or(0);
+        self.peak
+            .fetch_max(u64::from(bits) << 32 | u64::from(stream), Relaxed);
+        let most = f32::from_bits(bits);
+        self.wild.add(u64::from(most.is_nan() || most > SANE));
+        most
+    }
+
+    /// As `heard`, for a block on its way to the title. One that is no sound becomes silence, and this is true: the
+    /// caller then forgets the history that made it.
+    pub fn guard(&self, stream: u32, block: &mut [f32]) -> bool {
+        let sound = self.heard(stream, block) <= SANE;
+        if !sound {
+            block.fill(0.0);
+        }
+        !sound
+    }
+
+    fn say(&self, name: &str, out: &mut String) {
+        let peak = self.peak.swap(0, Relaxed);
+        let (most, stream) = (f32::from_bits((peak >> 32) as u32), peak as u32);
+        let _ = write!(
+            out,
+            " {name}_peak={most:.3e} {name}_loudest={stream} {name}_wild={}",
+            self.wild.take()
+        );
+    }
+}
+
 /// How often, how long together, and the longest, in microseconds.
 pub struct Times {
     count: Count,
@@ -61,12 +117,31 @@ pub static DROPPED: Count = Count(AtomicU64::new(0));
 /// Opus packets decoded, and those that gave the title an error.
 pub static OPUS: Times = Times::none();
 pub static OPUS_FAILED: Count = Count(AtomicU64::new(0));
+/// By number of the decoder.
+pub static OPUS_OUT: Source = Source::new();
 /// Blocks of the audio DSP, and those that had sound going in and only silence coming out.
 pub static DSP: Times = Times::none();
 pub static DSP_SILENCED: Count = Count(AtomicU64::new(0));
+/// What goes into the audio DSP and comes out of it, by length of the stream's impulse response.
+pub static DSP_IN: Source = Source::new();
+pub static DSP_OUT: Source = Source::new();
+/// The strongest impulse response read (the bits of the root of its energy), those read only after activation, and those
+/// refused.
+pub static DSP_RESPONSE: AtomicU64 = AtomicU64::new(0);
+pub static DSP_LATE: Count = Count(AtomicU64::new(0));
+pub static DSP_REFUSED: Count = Count(AtomicU64::new(0));
+/// Responses whose memory held something else at the first command than at activation, and the strongest of those then
+/// (NaN: no response at all).
+pub static DSP_FREED: Count = Count(AtomicU64::new(0));
+pub static DSP_FREED_RESPONSE: AtomicU64 = AtomicU64::new(0);
 /// Passes of the XMA decoder, and rings that a pass found empty although their voice goes on.
 pub static XMA: Times = Times::none();
 pub static XMA_DRY: Count = Count(AtomicU64::new(0));
+/// XMA frames that did not decode (they are silence), and samples at full scale, which wrong decoding is full of.
+/// Its samples are 16-bit: they need no guard. By number of the context.
+pub static XMA_OUT: Source = Source::new();
+pub static XMA_BAD: Count = Count(AtomicU64::new(0));
+pub static XMA_FULL: Count = Count(AtomicU64::new(0));
 
 /// Moves of sound threads between the levels of `BAREMETAL_SOUND_THREADS`, and those that macOS did not make as asked.
 static MOVES: Count = Count(AtomicU64::new(0));
@@ -181,11 +256,34 @@ pub fn said() -> String {
         ("dropped", &DROPPED),
         ("opus_failed", &OPUS_FAILED),
         ("dsp_silenced", &DSP_SILENCED),
+        ("dsp_late", &DSP_LATE),
+        ("dsp_refused", &DSP_REFUSED),
+        ("dsp_freed", &DSP_FREED),
         ("xma_dry", &XMA_DRY),
+        ("xma_bad", &XMA_BAD),
+        ("xma_full", &XMA_FULL),
         ("sound_moves", &MOVES),
         ("sound_moves_refused", &MOVES_REFUSED),
     ] {
         let _ = write!(out, " {name}={}", count.take());
+    }
+    for (name, source) in [
+        ("opus", &OPUS_OUT),
+        ("xma", &XMA_OUT),
+        ("dsp_in", &DSP_IN),
+        ("dsp", &DSP_OUT),
+    ] {
+        source.say(name, &mut out);
+    }
+    for (name, strongest) in [
+        ("dsp_response", &DSP_RESPONSE),
+        ("dsp_freed_response", &DSP_FREED_RESPONSE),
+    ] {
+        let _ = write!(
+            out,
+            " {name}={:.3e}",
+            f32::from_bits(strongest.swap(0, Relaxed) as u32)
+        );
     }
     for (at, worker) in WORKERS
         .lock()
@@ -216,5 +314,24 @@ mod tests {
         times.add(Duration::from_micros(12));
         assert_eq!(times.take(), [2, 42, 30]);
         assert_eq!(times.take(), [0; 3]);
+    }
+
+    #[test]
+    fn a_source_lets_sound_through_and_silences_what_is_none() {
+        let source = Source::new();
+        let mut loud = [0.5, -2.0];
+        assert!(!source.guard(7, &mut loud));
+        assert_eq!(loud, [0.5, -2.0]);
+        let mut said = String::new();
+        source.say("x", &mut said);
+        assert_eq!(said, " x_peak=2.000e0 x_loudest=7 x_wild=0");
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, -5.0] {
+            let mut block = [0.5, bad, 0.25];
+            assert!(source.guard(3, &mut block));
+            assert_eq!(block, [0.0; 3]);
+        }
+        said.clear();
+        source.say("x", &mut said);
+        assert_eq!(said, " x_peak=NaN x_loudest=3 x_wild=4");
     }
 }

@@ -11,6 +11,7 @@
 //! before the executable's own TLS callbacks and entry point.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
@@ -222,6 +223,49 @@ fn load_late(
     })
 }
 
+/// Takes the program's one lock: no writes into `protect`, and with `alone` no other programs and no network.
+fn lock(protect: Option<&Path>, alone: bool) -> Result<(), String> {
+    baremetal_platform::lock::take(protect, alone).map_err(|why| match protect {
+        Some(_) => format!("the game folder could not be protected, so the game was not started: {why}"),
+        None => why,
+    })?;
+    if let Some(folder) = protect {
+        tracing::info!(?folder, "the game folder is protected: neither this program nor its children can write there");
+    }
+    Ok(())
+}
+
+/// Stops the start when archives of the title lack their mark, as after a copy that left zeros: the
+/// title would only stop later, without a word. The launcher looks for "copy these again".
+fn check_archives(title_dir: &Path) -> Result<()> {
+    let mut damaged = Vec::new();
+    // Hidden names are macOS's own: "._" files on an exFAT drive, and a drive's trash, which may not be read.
+    let entries = walkdir::WalkDir::new(title_dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'));
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if entry.file_type().is_dir() || !name.ends_with(".rpf") {
+            continue;
+        }
+        let mut start = Vec::new();
+        std::fs::File::open(entry.path())
+            .and_then(|file| file.take(4).read_to_end(&mut start))
+            .with_context(|| format!("reading {}", entry.path().display()))?;
+        if start != b"9FPR" {
+            let path = entry.path().strip_prefix(title_dir).unwrap_or(entry.path());
+            damaged.push(path.display().to_string());
+        }
+    }
+    anyhow::ensure!(
+        damaged.is_empty(),
+        "these game files are damaged, copy these again: {}",
+        damaged.join(", ")
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     exe: &Path,
@@ -234,9 +278,32 @@ pub fn run(
     headless: bool,
 ) -> Result<u32> {
     let loading = totals_clock();
-    let resolution = execute.then(resolution::Requested::from_switches);
+    // First of all: nothing of the title is open yet, and nothing else is loaded.
+    let protect = baremetal_core::switches::PROTECT_GAME_DIR.var().ok().map(std::path::PathBuf::from);
+    if !execute {
+        lock(protect.as_deref(), false).map_err(anyhow::Error::msg)?;
+    }
+    let resolution = execute.then(|| {
+        let asked = resolution::Requested::from_switches();
+        let (output, scale) = asked.picture();
+        // Only upscaler 6 is the one whose place FSR 4 takes, at the size asked for.
+        let own = resolution::asked_upscaler() == Some(6);
+        let notes = baremetal_core::Config::load().and_then(|cfg| cfg.cache_subdir("fsr4")).ok();
+        let runtime = baremetal_gpu::native::fsr4::find(scale, own, notes.as_deref());
+        let locked = lock(protect.as_deref(), runtime.is_some());
+        if protect.is_some() {
+            locked.clone().map_err(anyhow::Error::msg)?;
+        }
+        if let Some(runtime) = runtime {
+            baremetal_gpu::native::fsr4::start(runtime, output, scale, locked);
+        }
+        Ok::<_, anyhow::Error>(asked)
+    }).transpose()?;
     baremetal_gpu::clock::initialize();
     let title_dir = exe.parent().unwrap_or(Path::new("."));
+    if execute {
+        check_archives(title_dir)?;
+    }
     let bytes = load_time::TOTALS
         .timed(load_time::READ, || std::fs::read(exe))
         .with_context(|| format!("reading {}", exe.display()))?;
@@ -435,7 +502,11 @@ pub fn run(
         }
     }
     // The title's graphics go to a layer: the window's, or one with no window.
-    let layer = baremetal_gpu::native::create_layer(crate::window::WIDTH, crate::window::HEIGHT)
+    // As large as the title's picture, or macOS would only get it shrunk to the window's 1920x1080.
+    let (width, height) = baremetal_loader::resolution::asked_output()
+        .map_or((crate::window::WIDTH, crate::window::HEIGHT), |(w, h)| (w as usize, h as usize));
+    tracing::info!(width, height, "the layer the pictures are shown on");
+    let layer = baremetal_gpu::native::create_layer(width, height)
         .map_err(|e| anyhow::anyhow!("no layer to present into: {e}"))?;
     baremetal_gpu::native::set_layer(layer.as_ptr())
         .map_err(|e| anyhow::anyhow!("no layer to present into: {e}"))?;
@@ -544,7 +615,31 @@ impl Observer for PoolFeed {
 
 #[cfg(test)]
 mod tests {
-    use super::absent_title_dlls;
+    use super::{absent_title_dlls, check_archives};
+
+    #[test]
+    fn archives_without_their_mark_stop_the_start_and_are_all_named() {
+        let dir = std::env::temp_dir().join(format!("baremetal-archives-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("more")).unwrap();
+        std::fs::create_dir_all(dir.join(".Trashes")).unwrap();
+        let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+        write("good.rpf", b"9FPR and the rest");
+        write("._good.rpf", b"not an archive");
+        write(".Trashes/old.rpf", &[0; 16]);
+        write("other.bin", &[0; 16]);
+        let good = check_archives(&dir);
+        write("b.rpf", &[0; 128 << 10]);
+        write("a.RPF", b"9F");
+        write("more/c.rpf", b"something else");
+        let bad = check_archives(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        good.unwrap();
+        assert_eq!(
+            bad.unwrap_err().to_string(),
+            "these game files are damaged, copy these again: a.RPF, b.rpf, more/c.rpf"
+        );
+    }
 
     #[test]
     fn absent_title_dlls_are_named_once_and_runtime_dlls_never() {
