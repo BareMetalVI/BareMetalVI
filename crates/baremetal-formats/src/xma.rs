@@ -507,6 +507,34 @@ fn sine_window(n: usize) -> Vec<f32> {
         .collect()
 }
 
+const QUANT_MIN: i32 = -64;
+const QUANT_LEN: usize = 320;
+
+fn quant_table() -> &'static [f32; QUANT_LEN] {
+    static QUANT: OnceLock<[f32; QUANT_LEN]> = OnceLock::new();
+    QUANT.get_or_init(|| std::array::from_fn(|i| 10f32.powf((i as i32 + QUANT_MIN) as f32 / 20.0)))
+}
+
+fn read_quant_step(b: &mut Bits<'_>) -> i32 {
+    // Quantisation step (16-bit samples: 90 * 16 >> 4).
+    let mut quant_step = 90;
+    let step = b.signed(6);
+    quant_step += step;
+    if step == -32 || step == 31 {
+        let negative = step == -32;
+        let mut quant = 0;
+        while b.pos + 5 <= b.end {
+            let ext = b.read(5) as i32;
+            quant += ext;
+            if ext != 31 {
+                break;
+            }
+        }
+        quant_step += if negative { -quant } else { quant };
+    }
+    quant_step
+}
+
 // The frame decoder.
 
 #[derive(Clone)]
@@ -1047,26 +1075,7 @@ impl Decoder {
                     self.ch[self.channel_indexes[i]].num_vec_coeffs = subframe_len;
                 }
             }
-            // Quantisation step (16-bit samples: 90 * 16 >> 4).
-            let mut quant_step = 90;
-            let mut step = b.signed(6);
-            quant_step += step;
-            if step == -32 || step == 31 {
-                let negative = step == -32;
-                let mut quant = 0;
-                while b.pos + 5 < b.end {
-                    step = b.read(5) as i32;
-                    if step != 31 {
-                        break;
-                    }
-                    quant += 31;
-                }
-                quant_step += if negative {
-                    -(quant + step)
-                } else {
-                    quant + step
-                };
-            }
+            let quant_step = read_quant_step(b);
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
             } else {
@@ -1102,7 +1111,7 @@ impl Decoder {
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
             let sfb = self.sfb_offsets[self.table_idx];
-            let mut tmp = [0f32; FRAME_SAMPLES];
+            let quants = quant_table();
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
                 let sf = ch.saved_scale_factors[ch.scale_factors];
@@ -1110,16 +1119,18 @@ impl Decoder {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp =
                         ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
-                    for (t, &c) in tmp[sfb[band]..end]
-                        .iter_mut()
-                        .zip(&ch.coeffs[sfb[band]..end])
-                    {
-                        *t = c * quant;
+                    let qi = exp - QUANT_MIN;
+                    let quant = if qi >= 0 && (qi as usize) < QUANT_LEN {
+                        quants[qi as usize]
+                    } else {
+                        10f32.powf(exp as f32 / 20.0)
+                    };
+                    for c in &mut ch.coeffs[sfb[band]..end] {
+                        *c *= quant;
                     }
                 }
                 imdct_half(
-                    &tmp[..subframe_len],
+                    &ch.coeffs[..subframe_len],
                     &mut ch.out[at..at + subframe_len],
                     scale,
                 );
@@ -1859,5 +1870,35 @@ mod tests {
             );
             assert!(errors == 0 && snr > 40.0);
         }
+    }
+
+    #[test]
+    fn quant_table_matches_powf_and_quant_step_handles_truncation() {
+        let table = quant_table();
+        for i in 0..QUANT_LEN {
+            let exp = i as i32 + QUANT_MIN;
+            let want = 10f32.powf(exp as f32 / 20.0);
+            assert!((table[i] - want).abs() <= want * 1e-6, "exp={exp}");
+        }
+        // Truncated positive escape (+31, 0 extension bits left): must NOT double-add +31.
+        let pos_trunc = [0b0111_1100u8]; // signed 6-bit 31 = 011111
+        let mut b = Bits { data: &pos_trunc, pos: 0, end: 6 };
+        assert_eq!(read_quant_step(&mut b), 90 + 31);
+
+        // Truncated negative escape (-32, 0 extension bits left): must NOT cancel -32.
+        let neg_trunc = [0b1000_0000u8]; // signed 6-bit -32 = 100000
+        let mut b = Bits { data: &neg_trunc, pos: 0, end: 6 };
+        assert_eq!(read_quant_step(&mut b), 90 - 32);
+
+        // Exact-boundary 5-bit extension (b.pos + 5 == b.end): must read ext = 7.
+        // 011111 (+31) followed by 00111 (+7) => 11 bits total.
+        let pos_ext = [0b0111_1100u8, 0b1110_0000u8];
+        let mut b = Bits { data: &pos_ext, pos: 0, end: 11 };
+        assert_eq!(read_quant_step(&mut b), 90 + 31 + 7);
+
+        // Multi-chunk negative escape: 100000 (-32), 11111 (-31), 00010 (-2) => 16 bits.
+        let neg_ext = [0b1000_0011u8, 0b1110_0010u8];
+        let mut b = Bits { data: &neg_ext, pos: 0, end: 16 };
+        assert_eq!(read_quant_step(&mut b), 90 - 32 - 31 - 2);
     }
 }

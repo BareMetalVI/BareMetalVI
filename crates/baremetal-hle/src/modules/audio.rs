@@ -494,7 +494,7 @@ impl Xma {
         }));
         self.occupied[index as usize / 64].fetch_or(1 << (index % 64), Ordering::Release);
         drop(slot);
-        wake_decoder();
+        wake_decoder_slot(index);
     }
 
     fn disable(&self, index: u32) {
@@ -546,7 +546,7 @@ impl Xma {
             t.partial_takes += u32::from(blocks < size);
         }
         drop(slot);
-        wake_decoder();
+        wake_decoder_slot(index);
     }
 
     /// The indices of the enabled contexts, in ascending order.
@@ -565,10 +565,19 @@ impl Xma {
 
     /// Fills every enabled context's output as far as it has room; false
     /// when there was none to fill.
+    #[cfg(test)]
     fn pump(&self) -> bool {
+        self.pump_partition(0, 1)
+    }
+
+    /// Fills enabled contexts assigned to `worker` (`index % workers == worker`).
+    fn pump_partition(&self, worker: usize, workers: usize) -> bool {
         let start = Instant::now();
         let mut active = 0;
-        for index in self.enabled() {
+        for index in self
+            .enabled()
+            .filter(|&index| (index as usize) % workers == worker)
+        {
             if let (Some(context), Some(voice)) = (
                 self.context(index),
                 &mut *lock(&self.voices[index as usize]),
@@ -582,7 +591,7 @@ impl Xma {
             crate::sound::XMA.add(took);
         }
         if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            tracing::debug!(worker, active, ms = took.as_millis(), "slow XMA decoding pass");
         }
         active > 0
     }
@@ -766,28 +775,46 @@ fn dump_input(index: u32, context: Context) {
 /// thread looks for voices before it parks; an unpark that lands before the
 /// park leaves a token that makes it return at once. So the thread either
 /// sees the voice or is woken, and a wake-up is never missed.
-fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("baremetal XMA decoder".into())
-                .spawn(|| {
+const XMA_WORKERS: usize = 2;
+
+/// Starts the XMA decoding workers on first use and wakes the owner of
+/// context `index` (`index % workers`).
+///
+/// Each worker parks with no timeout while it has no enabled voice. Callers
+/// publish the voice bit before calling this; an unpark that arrives before
+/// `park()` leaves a token so the worker re-scans immediately.
+fn wake_decoder_slot(index: u32) {
+    static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
+    let threads = DECODERS.get_or_init(|| {
+        let mut threads = Vec::with_capacity(XMA_WORKERS);
+        for worker in 0..XMA_WORKERS {
+            let spawned = std::thread::Builder::new()
+                .name(format!("baremetal XMA decoder {worker}"))
+                .spawn(move || {
                     loop {
                         crate::sound::keep_priority(false);
-                        if xma().pump() {
-                            // A 256-byte output block lasts 2.7 ms at 48 kHz
-                            // mono. Polling also sees what a title writes to
-                            // a context without a command.
-                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        if xma().pump_partition(worker, XMA_WORKERS) {
+                            // A 256-byte stereo output block lasts 1.33 ms at
+                            // 48 kHz; polling every 1 ms keeps rings fed and
+                            // notices title writes made without a command.
+                            std::thread::park_timeout(std::time::Duration::from_millis(1));
                         } else {
                             std::thread::park();
                         }
                     }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                });
+            match spawned {
+                Ok(handle) => threads.push(handle.thread().clone()),
+                Err(error) => {
+                    tracing::warn!(worker, %error, "XMA decoder: worker failed to spawn");
+                }
+            }
+        }
+        threads
+    });
+    if !threads.is_empty() {
+        threads[index as usize % threads.len()].unpark();
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1533,6 +1560,81 @@ mod tests {
         ApuFree(output);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
         assert_eq!(filled, 220, "a voice enabled after idling was not decoded");
+    }
+
+    #[test]
+    fn xma_pump_partition_covers_every_enabled_voice_once() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 6, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+
+        let mut outputs = Vec::new();
+        for idx in [1u32, 2, 3, 4] {
+            let mut out = std::ptr::null_mut();
+            let mut out_apu = 0;
+            assert_eq!(ApuAlloc(&mut out, &mut out_apu, 0x400, 0x100, 2), S_OK);
+            let context = Context(request.arrays[4].cast::<u32>().wrapping_add(idx as usize * 16));
+            context.set(0, 2 | 1 << 20 | 4 << 22);
+            context.set(1, 1 << 31 | 3 << 27);
+            context.set(2, 32);
+            context.set(5, input_apu);
+            context.set(7, out_apu);
+            context.set(9, 0);
+            outputs.push((idx, out));
+        }
+
+        // Enable directly without waking background workers so partitioning is tested deterministically.
+        let xma_state = xma();
+        for &(idx, _) in &outputs {
+            let mut slot = lock(&xma_state.voices[idx as usize]);
+            *slot = Some(Box::new(Voice {
+                decoder: None,
+                pcm: VecDeque::new(),
+                skip: 0,
+                ended: false,
+                trace: Trace {
+                    since: Instant::now(),
+                    produced: 0,
+                    taken: 0,
+                    takes: 0,
+                    partial_takes: 0,
+                    frames: 0,
+                    bad_frames: 0,
+                    peak: 0,
+                    ended_ms: None,
+                },
+            }));
+            xma_state.occupied[idx as usize / 64].fetch_or(1 << (idx % 64), Ordering::Release);
+        }
+        drop(xma_state);
+
+        assert!(xma().pump_partition(0, 2));
+        for &(idx, _) in &outputs {
+            let context = xma().context(idx).unwrap();
+            let full = context.field(1, 31, 1) == 0;
+            assert_eq!(full, idx % 2 == 0, "worker 0 must only pump even index {idx}");
+        }
+        assert!(xma().pump_partition(1, 2));
+        for &(idx, _) in &outputs {
+            let context = xma().context(idx).unwrap();
+            assert_eq!(context.field(1, 31, 1), 0, "worker 1 must fill odd index {idx}");
+            xma().disable(idx);
+        }
+
+        for (_, out) in outputs {
+            ApuFree(out);
+        }
+        ApuFree(input);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
     }
 
     /// A loop over the first two frames, which ends after the second
