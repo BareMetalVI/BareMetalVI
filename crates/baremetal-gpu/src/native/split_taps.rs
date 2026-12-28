@@ -25,7 +25,7 @@ const READ: &str = " split";
 /// The two programs that take a program's place.
 pub(super) struct Split<B: GraphicsBackend> {
     work: Rc<ComputePso<B>>,
-    read: Rc<ComputePso<B>>,
+    pub(super) read: Rc<ComputePso<B>>,
     /// The dwords a texel takes.
     words: u32,
     textures: [(usize, usize); 2],
@@ -48,6 +48,11 @@ pub(super) fn is_work(name: &str) -> bool {
 /// The name of the program that `work` is the pass over the texels of.
 pub(super) fn whole(work: &str) -> &str {
     work.trim_end_matches(WORK)
+}
+
+/// The name of the program that takes the place of `whole` behind that pass.
+pub(super) fn read(whole: &str) -> String {
+    format!("{whole}{READ}")
 }
 
 /// The two programs of compute program `name`, with their names; none where the switch is off or it is
