@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 /// The first start: one step on each screen, with one clear button.
 struct SetupView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.theme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dropping = false
 
@@ -13,11 +14,16 @@ struct SetupView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 18) {
-                    Image(systemName: step.symbol)
-                        .font(.system(size: 64, weight: .light))
-                        .foregroundStyle(.tint)
-                        .frame(height: 80)
-                        .accessibilityHidden(true)
+                    if step == .welcome {
+                        Wordmark(theme: theme, size: 150)
+                            .padding(.bottom, 4)
+                    } else {
+                        Image(systemName: step.symbol)
+                            .font(.system(size: 64, weight: .light))
+                            .foregroundStyle(.tint)
+                            .frame(height: 80)
+                            .accessibilityHidden(true)
+                    }
                     Text(impossible ? "This Mac cannot play the game" : step.title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                     Text(impossible ? "Here is why." : step.text).font(.title3).foregroundStyle(.secondary)
                     content(step)
@@ -43,6 +49,7 @@ struct SetupView: View {
             }
             .padding(20)
         }
+        .tint(theme.accent)
         .background(.background)
         .animation(reduceMotion ? nil : .default, value: step)
         .dropDestination(for: URL.self) { urls, _ in

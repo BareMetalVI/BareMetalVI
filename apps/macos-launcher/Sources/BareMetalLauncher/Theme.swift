@@ -2,23 +2,24 @@ import AppKit
 import SwiftUI
 
 /// Visual tokens for the launcher. Every surface is built in SwiftUI using system typography
-/// and calibrated tonal palettes; no external fonts or stock imagery are used.
+/// and calibrated tonal palettes; no game assets are bundled.
 struct Theme: Identifiable, Equatable {
     var id: String
     var name: String
     var subtitle: String
 
-    // Main stage vertical top-to-bottom backdrop gradient
+    // Main hero backdrop gradient + atmospheric horizon glow
     var canvasTop: Color
     var canvasMid: Color
     var canvasBottom: Color
+    var horizonGlow: Color
     var scrimTint: Color
 
     // Stage surfaces & typography (always on dark canvas)
     var inkPrimary: Color
     var inkSecondary: Color
 
-    // Settings dark-mode harmonized surfaces
+    // Settings / Inspector dark-mode harmonized surfaces
     var sheetDark: Color
     var sidebarDark: Color
 
@@ -31,73 +32,81 @@ struct Theme: Identifiable, Equatable {
     var stopTop: Color
     var stopBottom: Color
 
-    // Swatch preview stops for the Settings theme selector (top to bottom)
+    // Swatch preview stops
     var swatchStops: [Color]
+    /// Bundled original key-art backdrop image name (without extension) in `Resources/`.
+    var heroAssetName: String
 
     static let dusk = Theme(
         id: "neonSunset",
         name: "Dusk",
-        subtitle: "Twilight plum and coastal rose",
-        canvasTop: Color(hex: 0x7A2B54),
-        canvasMid: Color(hex: 0x39193D),
-        canvasBottom: Color(hex: 0x120B1D),
-        scrimTint: Color(hex: 0x4C1D42),
-        inkPrimary: Color(hex: 0xF7F4F1),
-        inkSecondary: Color(hex: 0xC2B8CC),
-        sheetDark: Color(hex: 0x181522),
-        sidebarDark: Color(hex: 0x13101B),
-        accent: Color(hex: 0xD1496E),
-        accentSoft: Color(hex: 0xF08DA1),
-        playTop: Color(hex: 0xD6486E),
-        playBottom: Color(hex: 0xB33255),
+        subtitle: "Vice twilight plum and coral rose",
+        canvasTop: Color(hex: 0x7A2756),
+        canvasMid: Color(hex: 0x35163D),
+        canvasBottom: Color(hex: 0x0F0A1A),
+        horizonGlow: Color(hex: 0xF06880),
+        scrimTint: Color(hex: 0x45183E),
+        inkPrimary: Color(hex: 0xFAF6F4),
+        inkSecondary: Color(hex: 0xD2C4DC),
+        sheetDark: Color(hex: 0x161320),
+        sidebarDark: Color(hex: 0x110E19),
+        accent: Color(hex: 0xE44D74),
+        accentSoft: Color(hex: 0xF79BB2),
+        playTop: Color(hex: 0xE85178),
+        playBottom: Color(hex: 0xC1335A),
         playInk: Color(hex: 0xFFF9FA),
-        stopTop: Color(hex: 0xC43E43),
-        stopBottom: Color(hex: 0x9F2D32),
-        swatchStops: [Color(hex: 0x8F3363), Color(hex: 0x411B45), Color(hex: 0x120B1D)]
+        stopTop: Color(hex: 0xD24248),
+        stopBottom: Color(hex: 0xA82E34),
+        swatchStops: [Color(hex: 0x993468), Color(hex: 0x3D1842), Color(hex: 0x0E0918)],
+        heroAssetName: "dusk-hero"
     )
 
     static let oceanDrive = Theme(
         id: "oceanDrive",
         name: "Ocean Drive",
-        subtitle: "Deep Atlantic slate and sea-glass",
-        canvasTop: Color(hex: 0x1A737C),
-        canvasMid: Color(hex: 0x0F3E4E),
-        canvasBottom: Color(hex: 0x07131B),
-        scrimTint: Color(hex: 0x0D4B59),
-        inkPrimary: Color(hex: 0xF1F7F8),
-        inkSecondary: Color(hex: 0xA8C0CA),
-        sheetDark: Color(hex: 0x121C23),
-        sidebarDark: Color(hex: 0x0E161C),
-        accent: Color(hex: 0x228A86),
-        accentSoft: Color(hex: 0x6FD0C9),
-        playTop: Color(hex: 0x289B96),
-        playBottom: Color(hex: 0x1C7B78),
-        playInk: Color(hex: 0xF4FCFB),
-        stopTop: Color(hex: 0xC43E43),
-        stopBottom: Color(hex: 0x9F2D32),
-        swatchStops: [Color(hex: 0x1F8A94), Color(hex: 0x11495A), Color(hex: 0x07131B)]
+        subtitle: "Atlantic dusk slate and sea-glass",
+        canvasTop: Color(hex: 0x177280),
+        canvasMid: Color(hex: 0x0D384A),
+        canvasBottom: Color(hex: 0x061119),
+        horizonGlow: Color(hex: 0x44CFCB),
+        scrimTint: Color(hex: 0x0B404E),
+        inkPrimary: Color(hex: 0xF2F8F9),
+        inkSecondary: Color(hex: 0xB2CCD6),
+        sheetDark: Color(hex: 0x101A21),
+        sidebarDark: Color(hex: 0x0C141A),
+        accent: Color(hex: 0x26A19B),
+        accentSoft: Color(hex: 0x7AE3DC),
+        playTop: Color(hex: 0x2AB0AA),
+        playBottom: Color(hex: 0x1D8681),
+        playInk: Color(hex: 0xF5FDFC),
+        stopTop: Color(hex: 0xD24248),
+        stopBottom: Color(hex: 0xA82E34),
+        swatchStops: [Color(hex: 0x1F8A94), Color(hex: 0x104455), Color(hex: 0x061118)],
+        heroAssetName: "dusk-hero"
     )
 
     static let titanium = Theme(
         id: "midnightChrome",
         name: "Titanium",
         subtitle: "Anodized graphite and satin aluminum",
-        canvasTop: Color(hex: 0x414C60),
-        canvasMid: Color(hex: 0x222836),
-        canvasBottom: Color(hex: 0x0E1016),
-        scrimTint: Color(hex: 0x2A3242),
-        inkPrimary: Color(hex: 0xF4F5F7),
-        inkSecondary: Color(hex: 0xACB3C0),
-        sheetDark: Color(hex: 0x181B21),
-        sidebarDark: Color(hex: 0x13151A),
-        accent: Color(hex: 0x527DA8),
-        accentSoft: Color(hex: 0x97BCE0),
-        playTop: Color(hex: 0xECEEF2),
-        playBottom: Color(hex: 0xD6DAE2),
-        playInk: Color(hex: 0x131518),
-        stopTop: Color(hex: 0xC43E43),
-        stopBottom: Color(hex: 0x9F2D32),
-        swatchStops: [Color(hex: 0x505D75), Color(hex: 0x272E3E), Color(hex: 0x0E1016)]
+        canvasTop: Color(hex: 0x434F66),
+        canvasMid: Color(hex: 0x202736),
+        canvasBottom: Color(hex: 0x0C0F16),
+        horizonGlow: Color(hex: 0x92B2D8),
+        scrimTint: Color(hex: 0x252D3D),
+        inkPrimary: Color(hex: 0xF5F6F8),
+        inkSecondary: Color(hex: 0xB6BDCB),
+        sheetDark: Color(hex: 0x16191F),
+        sidebarDark: Color(hex: 0x111419),
+        accent: Color(hex: 0x5E8EC0),
+        accentSoft: Color(hex: 0xA4C8EC),
+        playTop: Color(hex: 0xF2F4F7),
+        playBottom: Color(hex: 0xD8DCE4),
+        playInk: Color(hex: 0x121418),
+        stopTop: Color(hex: 0xD24248),
+        stopBottom: Color(hex: 0xA82E34),
+        swatchStops: [Color(hex: 0x505D75), Color(hex: 0x242B3A), Color(hex: 0x0C0E14)],
+        heroAssetName: "dusk-hero"
     )
 
     static let all = [dusk, oceanDrive, titanium]
@@ -133,80 +142,210 @@ extension EnvironmentValues {
     }
 }
 
-/// Calm, static backdrop for the launcher stage: either a vertical top-to-bottom theme gradient
-/// or a custom picture framed with top-to-bottom readability scrims. Zero per-frame
-/// timers or idle GPU cost.
+// MARK: - Native macOS 26 Liquid Glass Helpers (macOS 14–15 fallbacks)
+
+enum LauncherGlassVariant {
+    case regular
+    case clear
+}
+
+private struct NativeGlassModifier<S: InsettableShape>: ViewModifier {
+    var shape: S
+    var variant: LauncherGlassVariant
+    var tint: Color?
+    var interactive: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(opaqueFallback, in: shape)
+                .overlay(shape.strokeBorder(borderColor, lineWidth: contrast == .increased ? 1.5 : 1))
+        } else if #available(macOS 26, *) {
+            content.glassEffect(resolvedGlass, in: shape)
+        } else {
+            content
+                .background(variant == .clear ? .ultraThinMaterial : .regularMaterial, in: shape)
+                .background(tint?.opacity(0.18) ?? .clear, in: shape)
+                .overlay(shape.strokeBorder(borderColor, lineWidth: contrast == .increased ? 1.5 : 1))
+        }
+    }
+
+    @available(macOS 26, *)
+    private var resolvedGlass: Glass {
+        var base: Glass = variant == .clear ? .clear : .regular
+        if let tint { base = base.tint(tint) }
+        if interactive { base = base.interactive() }
+        return base
+    }
+
+    private var opaqueFallback: Color {
+        if let tint { return tint.opacity(0.92) }
+        return colorScheme == .dark ? Color(hex: 0x1A1824) : Color(nsColor: .controlBackgroundColor)
+    }
+
+    private var borderColor: Color {
+        if contrast == .increased {
+            return colorScheme == .dark ? Color.white.opacity(0.35) : Color.black.opacity(0.35)
+        }
+        return colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)
+    }
+}
+
+extension View {
+    func launcherGlass<S: InsettableShape>(
+        in shape: S,
+        variant: LauncherGlassVariant = .regular,
+        tint: Color? = nil,
+        interactive: Bool = false
+    ) -> some View {
+        modifier(NativeGlassModifier(shape: shape, variant: variant, tint: tint, interactive: interactive))
+    }
+
+    @ViewBuilder
+    func launcherBackgroundExtension() -> some View {
+        if #available(macOS 26, *) {
+            self.backgroundExtensionEffect()
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func launcherHiddenToolbarBackground() -> some View {
+        if #available(macOS 15, *) {
+            self.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        } else {
+            self
+        }
+    }
+}
+
+// MARK: - Hero Backdrop & Wordmark
+
+/// Full-bleed static backdrop for the launcher stage: either the tester's custom picture
+/// or the bundled Dusk skyline key art (falling back to a rich gradient).
+/// Zero per-frame timers or idle GPU cost.
 struct SceneBackground: View {
     var theme: Theme
     var art: NSImage?
 
+    @MainActor private static var cachedThemeArt: [String: NSImage] = [:]
+
+    private var resolvedArt: NSImage? {
+        if let art { return art }
+        return Self.bundledImage(named: theme.heroAssetName)
+    }
+
+    @MainActor
+    static func bundledImage(named name: String) -> NSImage? {
+        if let cached = cachedThemeArt[name] { return cached }
+        guard let url = Bundle.module.url(forResource: name, withExtension: "jpg")
+                ?? Bundle.main.url(forResource: name, withExtension: "jpg"),
+              let image = NSImage(contentsOf: url) else { return nil }
+        cachedThemeArt[name] = image
+        return image
+    }
+
     var body: some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-            ZStack {
+        ZStack {
+            LinearGradient(
+                stops: [
+                    .init(color: theme.canvasTop, location: 0.0),
+                    .init(color: theme.canvasMid, location: 0.50),
+                    .init(color: theme.canvasBottom, location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            if let backdrop = resolvedArt {
+                Color.clear
+                    .overlay {
+                        Image(nsImage: backdrop)
+                            .resizable()
+                            .scaledToFill()
+                    }
+                    .clipped()
+
+                // Calibrated cinematic readability scrim: lets skyline stay vivid while guaranteeing
+                // crisp contrast under the left wordmark and right card.
                 LinearGradient(
                     stops: [
-                        .init(color: theme.canvasTop, location: 0.0),
-                        .init(color: theme.canvasMid, location: 0.48),
-                        .init(color: theme.canvasBottom, location: 1.0)
+                        .init(color: theme.canvasBottom.opacity(0.38), location: 0.0),
+                        .init(color: theme.scrimTint.opacity(0.12), location: 0.25),
+                        .init(color: theme.canvasMid.opacity(0.32), location: 0.65),
+                        .init(color: theme.canvasBottom.opacity(0.76), location: 1.0)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
 
-                if let art {
-                    Image(nsImage: art)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: size.width, height: size.height)
-                        .clipped()
-
-                    // Aggressive, color-tinted top-to-bottom readability gradient: keeps the
-                    // top toolbar crisp and builds a rich colored dusk/teal/slate backdrop
-                    // behind the title, subtitle, presets, and launch controls.
-                    LinearGradient(
-                        stops: [
-                            .init(color: theme.canvasBottom.opacity(0.80), location: 0.0),
-                            .init(color: theme.scrimTint.opacity(0.38), location: 0.13),
-                            .init(color: theme.canvasTop.opacity(0.16), location: 0.28),
-                            .init(color: theme.scrimTint.opacity(0.52), location: 0.44),
-                            .init(color: theme.canvasMid.opacity(0.88), location: 0.60),
-                            .init(color: theme.canvasBottom.opacity(0.97), location: 0.78),
-                            .init(color: theme.canvasBottom, location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
+                RadialGradient(
+                    colors: [theme.canvasBottom.opacity(0.58), .clear],
+                    center: UnitPoint(x: 0.16, y: 0.56),
+                    startRadius: 30,
+                    endRadius: 480
+                )
+            } else {
+                RadialGradient(
+                    colors: [theme.horizonGlow.opacity(0.42), theme.canvasTop.opacity(0.14), .clear],
+                    center: UnitPoint(x: 0.72, y: 0.24),
+                    startRadius: 16,
+                    endRadius: 540
+                )
             }
         }
-        .ignoresSafeArea()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-/// Unified typographic mark for BareMetalVI. Single disciplined tonal voice with optical
-/// tight tracking and subtle top-lit sheen — no multi-color word splits or faux outlines.
+/// Iconic BareMetal VI emblem loaded from bundled transparent artwork with typographic fallback.
 struct Wordmark: View {
     var theme: Theme
-    var size: CGFloat = 54
+    var size: CGFloat = 190
+
+    @MainActor private static let cachedLogo: NSImage? = {
+        guard let url = Bundle.module.url(forResource: "baremetal-logo", withExtension: "png")
+                ?? Bundle.main.url(forResource: "baremetal-logo", withExtension: "png") else { return nil }
+        return NSImage(contentsOf: url)
+    }()
 
     var body: some View {
-        Text("BareMetalVI")
-            .font(.system(size: size, weight: .bold, design: .default))
-            .tracking(-size * 0.032)
-            .foregroundStyle(
-                LinearGradient(
-                    colors: [theme.inkPrimary, theme.inkPrimary.opacity(0.84)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
+        if let logo = Self.cachedLogo {
+            Image(nsImage: logo)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(height: size)
+                .shadow(color: .black.opacity(0.45), radius: 22, y: 8)
+                .accessibilityLabel("BareMetal VI")
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text("BareMetal")
+                    .font(.system(size: 54, weight: .bold, design: .default))
+                    .tracking(-1.9)
+                    .foregroundStyle(theme.inkPrimary)
+                Text("VI")
+                    .font(.system(size: 54, weight: .heavy, design: .default))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [theme.accentSoft, theme.accent],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            }
             .fixedSize()
-            .accessibilityLabel("BareMetalVI")
+            .shadow(color: .black.opacity(0.35), radius: 16, y: 5)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("BareMetal VI")
+        }
     }
 }
 
-/// Weighted, hardware-inspired primary button style for Play and Stop.
+/// Weighted, tactile primary button style for Play and primary hero actions.
 struct LaunchButtonStyle: ButtonStyle {
     var top: Color
     var bottom: Color
@@ -216,28 +355,29 @@ struct LaunchButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         configuration.label
             .foregroundStyle(ink)
             .background {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                shape
                     .fill(LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom))
-                    .brightness(pressed ? -0.07 : (hovering ? 0.045 : 0))
+                    .brightness(pressed ? -0.07 : (hovering ? 0.06 : 0))
             }
             .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                shape
                     .strokeBorder(
                         LinearGradient(
-                            colors: [.white.opacity(pressed ? 0.14 : 0.28), .white.opacity(0.05)],
+                            colors: [.white.opacity(pressed ? 0.18 : 0.38), .white.opacity(0.06)],
                             startPoint: .top,
                             endPoint: .bottom
                         ),
                         lineWidth: 1
                     )
             }
-            .shadow(color: Color.black.opacity(pressed ? 0.22 : 0.38), radius: pressed ? 4 : 12, y: pressed ? 2 : 6)
-            .scaleEffect(pressed && !reduceMotion ? 0.985 : 1.0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: pressed)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovering)
+            .shadow(color: top.opacity(pressed ? 0.20 : 0.42), radius: pressed ? 5 : 18, y: pressed ? 2 : 7)
+            .scaleEffect(pressed && !reduceMotion ? 0.985 : (hovering && !reduceMotion ? 1.012 : 1.0))
+            .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: pressed)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: hovering)
     }
 }
 
@@ -283,9 +423,9 @@ struct SettingsSection<HeaderAccessory: View, Content: View>: View {
             }
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(sectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(sectionFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(sectionBorder, lineWidth: 1)
             )
             if let footer {
@@ -299,7 +439,7 @@ struct SettingsSection<HeaderAccessory: View, Content: View>: View {
     }
 
     private var sectionFill: Color {
-        colorScheme == .dark ? Color.white.opacity(0.042) : Color(nsColor: .controlBackgroundColor)
+        colorScheme == .dark ? Color.white.opacity(0.045) : Color(nsColor: .controlBackgroundColor)
     }
 
     private var sectionBorder: Color {
@@ -336,8 +476,8 @@ struct MonoBadge: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let ink: Color = Color.primary.opacity(0.82)
-        let surface: Color = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
+        let ink: Color = Color.primary.opacity(0.84)
+        let surface: Color = isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.06)
         let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
         Text(text)
             .font(.system(size: 11, weight: .medium, design: .monospaced))

@@ -217,7 +217,9 @@ final class AppModel {
     var backups: [SaveBackup] = []
     var backupMessage: String?
 
-    var theme: Theme { Theme.named(LaunchOptions.value("--theme") ?? settings.data.theme) }
+    var theme: Theme {
+        LaunchOptions.value("--theme").map(Theme.named) ?? .dusk
+    }
 
     /// Whether the game folder holds an executable; checked off the main thread, because the
     /// first read of a protected folder (Downloads, Desktop) waits on macOS's permission prompt.
@@ -431,7 +433,7 @@ struct LauncherApp: App {
         Window("BareMetalVI Launcher", id: "main") {
             RootView()
                 .environment(model)
-                .frame(minWidth: 820, minHeight: 600)
+                .frame(minWidth: 960, minHeight: 620)
                 .task {
                     delegate.model = model
                     model.applyAppearance()
@@ -445,7 +447,8 @@ struct LauncherApp: App {
                     await model.autoplay()
                 }
         }
-        .defaultSize(width: 1000, height: 720)
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .defaultSize(width: 1200, height: 760)
         .commands { LauncherCommands(model: model) }
 
         Settings {
