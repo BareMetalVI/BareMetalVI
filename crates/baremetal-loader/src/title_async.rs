@@ -12,7 +12,7 @@ use crate::world_detail::number;
 use baremetal_core::switches::TITLE_ASYNC;
 
 /// Each with what its code names: a place, so far behind the address there, or an offset in an object (`None`).
-static SITES: [(Site, Option<usize>); 8] = [
+static SITES: [(Site, Option<usize>); 9] = [
     (
         Site {
             at: 0x522ddf7,
@@ -85,6 +85,15 @@ static SITES: [(Site, Option<usize>); 8] = [
         },
         None,
     ),
+    // Flushing a context flushes the async one linked to it too, if this byte in there is 1 (#1190).
+    (
+        Site {
+            at: 0x57005,
+            what: "a context's mark for work",
+            bytes: &[0x80, 0xb9, 0xa4, 0x21, 0x01, 0x00],
+        },
+        None,
+    ),
 ];
 
 /// With the switch at 0, what the sites name in the title's image of `size` bytes at `base`, in their order.
@@ -92,7 +101,7 @@ static SITES: [(Site, Option<usize>); 8] = [
 ///
 /// # Safety
 /// The image is mapped.
-pub unsafe fn asked(base: usize, size: usize) -> Option<[usize; 8]> {
+pub unsafe fn asked(base: usize, size: usize) -> Option<[usize; 9]> {
     if TITLE_ASYNC.on() {
         return None;
     }
@@ -114,8 +123,8 @@ pub unsafe fn asked(base: usize, size: usize) -> Option<[usize; 8]> {
 
 /// # Safety
 /// The image is mapped.
-unsafe fn find(base: usize, size: usize) -> Result<[usize; 8], &'static Site> {
-    let mut places = [0; 8];
+unsafe fn find(base: usize, size: usize) -> Result<[usize; 9], &'static Site> {
+    let mut places = [0; 9];
     for (place, (site, behind)) in places.iter_mut().zip(&SITES) {
         // SAFETY: the caller's mapped image; `matches` checks the bounds.
         let Patched::Done = (unsafe { matches(base, size, site) }) else {
@@ -152,7 +161,9 @@ mod tests {
         .map(|at| base + at);
         assert_eq!(
             found,
-            Ok([byte, recorded, fence, context, lists, 0x4c0, graph, 0xfe0])
+            Ok([
+                byte, recorded, fence, context, lists, 0x4c0, graph, 0xfe0, 0x121a4
+            ])
         );
     }
 }
