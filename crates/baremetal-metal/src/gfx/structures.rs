@@ -210,6 +210,66 @@ impl Drop for Object {
     }
 }
 
+#[allow(dead_code)]
+struct SendAllocBatch(Vec<Allocation>);
+
+// SAFETY: Objective-C `release` on `MTLAllocation` is thread-safe, and batches are sent
+// only after `removeAllocation` and `residency_timed(... set.commit())`.
+unsafe impl Send for SendAllocBatch {}
+
+/// Frees retired batches on a bounded background thread (at most 4 batches waiting).
+/// Falls back to dropping on the caller if full or unavailable.
+struct AsyncDropper<T: Send + 'static> {
+    tx: Option<std::sync::mpsc::SyncSender<T>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> AsyncDropper<T> {
+    fn new(name: &'static str) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<T>(4);
+        match std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    drop(batch);
+                }
+            }) {
+            Ok(thread) => Self {
+                tx: Some(tx),
+                thread: Some(thread),
+            },
+            Err(err) => {
+                tracing::warn!(%err, thread = name, "async drop thread unavailable; freeing inline");
+                Self {
+                    tx: None,
+                    thread: None,
+                }
+            }
+        }
+    }
+
+    fn retire(&self, batch: T) {
+        if let Some(tx) = &self.tx {
+            match tx.try_send(batch) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(batch))
+                | Err(std::sync::mpsc::TrySendError::Disconnected(batch)) => drop(batch),
+            }
+        } else {
+            drop(batch);
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for AsyncDropper<T> {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The structure at a title address. An address it was copied to shares it.
 struct Built {
     /// The stand-in for a bottom level without a triangle.
@@ -330,6 +390,7 @@ pub(crate) struct Structures {
     left: Vec<Left>,
     kept: VecDeque<(u64, Vec<Left>)>,
     dropped: Rc<RefCell<Vec<Allocation>>>,
+    dropper: AsyncDropper<SendAllocBatch>,
     sides: Vec<RawBuffer>,
     works: Vec<RawBuffer>,
     /// `BAREMETAL_METAL_RT_ROOMS_GO`: how many of `works`, from the front, lie there since the last report or longer.
@@ -796,6 +857,7 @@ impl Structures {
             left: Vec::new(),
             kept: VecDeque::new(),
             dropped,
+            dropper: AsyncDropper::new("metal-rt-drop"),
             sides: Vec::new(),
             works: Vec::new(),
             idle: baremetal_core::switch_on!(baremetal_core::switches::METAL_RT_ROOMS_GO).then_some(0),
@@ -1602,17 +1664,22 @@ impl Structures {
             }
         }
         let mut dropped = self.dropped.borrow_mut();
-        if (self.changed || !dropped.is_empty())
+        let retired = if (self.changed || !dropped.is_empty())
             && let Some(_changes) = RESIDENCY.changes()
         {
             for a in dropped.iter() {
                 self.set.removeAllocation(a);
             }
             crate::metal::residency_timed("structures", Some(&self.set), || self.set.commit());
-            dropped.clear();
             self.changed = false;
-        }
+            std::mem::take(&mut *dropped)
+        } else {
+            Vec::new()
+        };
         drop(dropped);
+        if !retired.is_empty() {
+            self.dropper.retire(SendAllocBatch(retired));
+        }
         if !self.queues.contains(queue) {
             queue.addResidencySet(&self.set);
             self.queues.push(queue.clone());
@@ -1955,3 +2022,85 @@ pub(super) fn lose_structures(prepared: &dyn Any) {
 #[cfg(test)]
 #[path = "structures_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod async_drop_tests {
+    use super::AsyncDropper;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::thread::ThreadId;
+
+    struct TrackDrop {
+        on_thread: mpsc::Sender<ThreadId>,
+        count: Arc<AtomicUsize>,
+        gate: Option<Arc<std::sync::Barrier>>,
+    }
+
+    impl Drop for TrackDrop {
+        fn drop(&mut self) {
+            if let Some(gate) = self.gate.take() {
+                gate.wait();
+            }
+            let _ = self.on_thread.send(std::thread::current().id());
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn async_drop_runs_off_caller_and_drains_on_drop() {
+        let caller = std::thread::current().id();
+        let count = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        {
+            let dropper = AsyncDropper::new("metal-rt-drop-test");
+            for _ in 0..3 {
+                dropper.retire(TrackDrop {
+                    on_thread: tx.clone(),
+                    count: count.clone(),
+                    gate: None,
+                });
+            }
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        let threads: Vec<_> = rx.try_iter().collect();
+        assert_eq!(threads.len(), 3);
+        assert!(threads.iter().all(|&id| id != caller));
+    }
+
+    #[test]
+    fn async_drop_falls_back_inline_when_full() {
+        let caller = std::thread::current().id();
+        let count = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let dropper = AsyncDropper::new("metal-rt-drop-full-test");
+        // Occupy the worker inside its first drop, fill the 4-slot queue, then verify the 6th runs inline.
+        dropper.retire(TrackDrop {
+            on_thread: tx.clone(),
+            count: count.clone(),
+            gate: Some(gate.clone()),
+        });
+        // Wait briefly for the worker to dequeue the gated item so all 4 channel slots are free.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for _ in 0..4 {
+            dropper.retire(TrackDrop {
+                on_thread: tx.clone(),
+                count: count.clone(),
+                gate: None,
+            });
+        }
+        // 6th item hits a full queue and must drop inline on the caller thread.
+        dropper.retire(TrackDrop {
+            on_thread: tx,
+            count: count.clone(),
+            gate: None,
+        });
+        assert_eq!(rx.try_recv().unwrap(), caller);
+        gate.wait();
+        drop(dropper);
+        assert_eq!(count.load(Ordering::SeqCst), 6);
+    }
+}
