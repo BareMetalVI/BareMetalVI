@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::command_verify::PrepMode;
 use crate::native::host::mirror_tests::Recording;
 use baremetal_formats::texture::{Desc, Swizzle};
 
@@ -165,12 +166,12 @@ fn a_texture_placed_again_before_its_first_write_is_probed_until_it() {
         t.textures.get_mut(&0).unwrap().uploads,
     ) = (u64::MAX, 1);
     t.textures.get_mut(&1).unwrap().hot_until = 0;
-    t.hot_keys = vec![0];
+    *t.hot_keys = vec![0];
     t.placed_again(0);
     t.placed_again(1);
     assert_eq!(t.textures[&0].hot_until, u64::MAX, "until its first write");
     assert_eq!(t.textures[&1].hot_until, 7 + u64::from(HOT));
-    assert_eq!(t.hot_keys, [0, 1], "each is in the list once");
+    assert_eq!(*t.hot_keys, [0, 1], "each is in the list once");
 }
 
 /// #229: `glyph_keys` probes whole at most once per non-zero frame, rotates `glyph_cursor`
@@ -558,8 +559,13 @@ fn a_written_movie_plane_is_synced_by_the_next_submission() {
     drop(off);
 
     let _on = switch::force(switch::FILMS_EACH_SUBMISSION);
-    t.probe_jobs_for_frame(12);
-    assert_eq!(t.film_keys.len(), 2, "only the planes");
+    // In a walk of their own, or on the way through the lists (`BAREMETAL_KEY_LISTS`).
+    for mode in [PrepMode::Off, PrepMode::On, PrepMode::Verify] {
+        let _lists = key_list::force(mode);
+        t.film_keys.clear();
+        t.probe_jobs_for_frame(12);
+        assert_eq!(t.film_keys, [keys[1], keys[0]], "only the planes, the hot one first");
+    }
     assert_eq!(synced(&mut t), keys);
     for key in keys {
         let tr = t.textures.get_mut(&key).unwrap();

@@ -304,7 +304,10 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use bitcode::split_taps::{HEAD as TAPS_HEAD, Part};
 pub use container::{FixedReads, Notes};
+/// The root slot of the texels' store between the two programs of [`Options::split_taps`].
+pub const TAPS_SLOT: u8 = 63;
 pub use heap_access::{StageHeapAccess, classify_heap_access};
 pub use lower::{check_same_lanes, count_outside};
 pub use sampler::StaticSampler;
@@ -747,6 +750,9 @@ pub struct Options {
     /// it stores nothing and a count of EXEC leaves it out.
     /// Guess: that is what the console's lanes past the count do (`docs/native-host.md`).
     pub thread_counts: bool,
+    /// Make one of the two programs of a filter that works on the texels round each of its pixels
+    /// (`bitcode/split_taps.rs`). [`Notes::split_taps`] is 0 where the program is no such filter.
+    pub split_taps: Option<Part>,
     /// A pixel program's colour targets of integer formats (bit n: `SV_Target` n): their outputs
     /// are declared uint and store the exported dwords' bits as they are. D3D12 wants a target's
     /// output type to match its format, and the console exports integer bits in float registers.
@@ -801,6 +807,7 @@ impl Default for Options {
             extra_params: 0,
             copy_params: [0; 32],
             thread_counts: false,
+            split_taps: None,
             integer_targets: 0,
             pixel_reads: None,
             sampler_words: true,
@@ -3806,9 +3813,9 @@ mod tests {
     }
 
     /// Pull-model barycentrics (`SPI_PS_INPUT_ADDR` bit 3: `<I/W, J/W, 1/W>`) and `POS_W_FLOAT`
-    /// (bit 11: `1/W`) emit valid DXIL containers: reading `<I/W, J/W, 1/W>` without an existing
-    /// `SV_Position` declares both `SV_Position` and `SV_Barycentrics`, while reading only `1/W`
-    /// (pull-model index 2 or `POS_W_FLOAT`) declares no `SV_Barycentrics` (#557).
+    /// (bit 11: `W`) emit valid DXIL containers: reading `<I/W, J/W, 1/W>` without an existing
+    /// `SV_Position` declares both `SV_Position` and `SV_Barycentrics`, while reading only
+    /// pull-model index 2 or `POS_W_FLOAT` declares no `SV_Barycentrics` (#557).
     #[test]
     fn pull_model_barycentrics_and_pos_w_emit_with_or_without_sv_position() {
         let osg1 = rows(&[("SV_Target", 16, false)], false);
@@ -3851,9 +3858,8 @@ mod tests {
         assert!(has(&out_rcp, b"SV_Position") && !has(&out_rcp, b"SV_Barycentrics"));
 
         let pos_w = [
-            0x7E02_5500, // v_rcp_f32 v1, v0
-            0xF800_180F,
-            0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+            0xF800_180Fu32,
+            0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
             0xBF81_0000,
         ];
         let out_pos_w = emit_pixel(&pos_w, vec![], 1 << 11, &narrow_pos, &osg1).unwrap();

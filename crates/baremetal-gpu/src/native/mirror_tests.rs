@@ -77,6 +77,8 @@ pub(in crate::native) struct Recording {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CapturedPass {
     Compute(Vec<CapturedDispatch>),
+    /// Why FSR 4 cannot make it, and the title's own dispatches.
+    TitleUpscale(Option<&'static str>, Vec<CapturedDispatch>),
     Render {
         color: Vec<(usize, Option<[u64; 4]>)>,
         depth: Option<usize>,
@@ -523,9 +525,8 @@ impl GraphicsBackend for Recording {
             let mut out = self.captured_passes.borrow_mut();
             for pass in work.passes {
                 match pass {
-                    Pass::Compute(dispatches) => {
-                        out.push(CapturedPass::Compute(
-                            dispatches
+                    Pass::Compute(dispatches) | Pass::TitleUpscale(_, dispatches) => {
+                        let dispatches = dispatches
                                 .iter()
                                 .map(|d| CapturedDispatch {
                                     pipeline: std::ptr::from_ref(d.pipeline) as usize,
@@ -537,8 +538,13 @@ impl GraphicsBackend for Recording {
                                     count: d.count.map(|(_, p, idx)| (p as usize, idx)),
                                     barrier_before: d.barrier_before,
                                 })
-                                .collect(),
-                        ));
+                                .collect();
+                        out.push(match pass {
+                            Pass::TitleUpscale(upscale, _) => {
+                                CapturedPass::TitleUpscale(upscale.parts.as_ref().err().copied(), dispatches)
+                            }
+                            _ => CapturedPass::Compute(dispatches),
+                        });
                     }
                     Pass::Render(render) => {
                         out.push(CapturedPass::Render {
@@ -4646,7 +4652,8 @@ fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
         assert_eq!(heap.twin_srvs.borrow().get(&index), Some(&key));
         let detail = h.backend.capture_descriptor(&heap.heap, index).2.unwrap();
         let expected = ViewDesc {
-            format: Format::R32Float, dim: None, mips, slices: (0, 1), swizzle: [4, 5, 0, 1],
+            format: Format::R32Float, dim: h.lamp_shadows.then_some(ViewDim::D2), mips, slices: (0, 1),
+            swizzle: [4, 5, 0, 1],
         };
         assert_eq!(*detail, EntryDetail::Image(Some(expected), lod.to_bits()));
     }
@@ -4662,6 +4669,102 @@ fn writable_twin_shader_views_keep_their_mips_and_swizzle() {
         }
     }
     crate::descriptor::forget(key);
+}
+
+#[test]
+fn a_depth_array_written_through_an_array_view_gets_an_array_twin() {
+    use crate::descriptor::View;
+    let mut h = NativeHost::new(Recording::default());
+    h.lamp_shadows = true;
+    let records = [0u32; 8];
+    let start = records.as_ptr() as u64;
+    let _heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+    let key = start as usize;
+    let desc = TextureDesc { dim: TexDim::D2Array, depth_or_layers: 3, ..TextureDesc::d2(Format::D16Unorm, 8, 8) };
+    let depth = h.texture(&desc).unwrap();
+    h.register_texture(key, &depth);
+    h.register_depth(key, &depth, &desc);
+    // R16_UNORM (56), 2D array (5): mip 0, slices 0..3, plane 0.
+    crate::descriptor::record(start, View::Unordered(key, 0, Some([56, 5, 0, 0, 3, 0, 0, 0, 0, 0])));
+    assert!(h.mirror(start).unwrap());
+    let twins = h.twins.borrow();
+    let twin = twins[&key].as_ref().expect("an array view gets a twin");
+    let ops = twin.copy(true);
+    assert_eq!(ops.len(), 3);
+    for (n, op) in ops.iter().enumerate() {
+        assert!(matches!(op, BlitOp::CopyDepthPlane { slice, mip: 0, .. } if *slice == n));
+    }
+    crate::descriptor::forget(key);
+}
+
+/// `BAREMETAL_LAMP_SHADOWS`: a view of some slices stores to these, not to the first ones; without the
+/// switch an array has no twin and a map of one slice is stored to as 2D, as before.
+#[test]
+fn a_view_of_some_slices_of_a_depth_array_shows_these_in_the_twin() {
+    use crate::descriptor::View;
+    for (on, layers, view, expected) in [
+        (true, 6, [56, 5, 0, 2, 3, 0, 0, 0, 0, 0], Some((Some(ViewDim::D2Array), (2, 3)))),
+        (true, 1, [56, 4, 0, 0, 0, 0, 0, 0, 0, 0], Some((Some(ViewDim::D2Array), (0, 1)))),
+        (false, 6, [56, 5, 0, 2, 3, 0, 0, 0, 0, 0], None),
+        (false, 1, [56, 4, 0, 0, 0, 0, 0, 0, 0, 0], Some((None, (0, 1)))),
+    ] {
+        let mut h = NativeHost::new(Recording::default());
+        h.lamp_shadows = on;
+        h.backend.capture_details.set(true);
+        let records = [0u32; 8];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+        let key = start as usize;
+        let dim = if layers > 1 { TexDim::D2Array } else { TexDim::D2 };
+        let desc = TextureDesc { dim, depth_or_layers: layers, ..TextureDesc::d2(Format::D16Unorm, 8, 8) };
+        let depth = h.texture(&desc).unwrap();
+        h.register_texture(key, &depth);
+        h.register_depth(key, &depth, &desc);
+        crate::descriptor::record(start, View::Unordered(key, 0, Some(view)));
+        assert!(h.mirror(start).unwrap());
+        assert_eq!(h.twins.borrow().get(&key).is_some_and(Option::is_some), expected.is_some());
+        if let Some((dim, slices)) = expected {
+            let EntryDetail::Image(Some(view), _) = *h.backend.capture_descriptor(&heap.heap, 0).2.unwrap() else {
+                panic!("a view of the twin");
+            };
+            assert_eq!((view.format, view.dim, view.slices), (Format::R16Unorm, dim, slices));
+        }
+        crate::descriptor::forget(key);
+    }
+}
+
+/// A lamp's shadow map of one slice: the title views it as 2D for writing, and its copy stores with
+/// a 2D array instruction. Lighting reads the depth texture, which later draws add to.
+#[test]
+fn a_one_slice_shadow_map_is_written_as_an_array_and_read_as_depth() {
+    use crate::descriptor::View;
+    for dimension in [4, 5] {
+        let mut h = NativeHost::new(Recording::default());
+        h.lamp_shadows = true;
+        h.backend.capture_details.set(true);
+        let records = [0u32; 16];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+        let key = start as usize;
+        let desc = TextureDesc::d2(Format::D16Unorm, 8, 8);
+        let depth = h.texture(&desc).unwrap();
+        h.register_texture(key, &depth);
+        h.register_depth(key, &depth, &desc);
+        // R16_UNORM (56): mip 0, slice 0 of 1 for an array, plane 0.
+        let slices = u32::from(dimension == 5);
+        crate::descriptor::record(start, View::Unordered(key, 0, Some([56, dimension, 0, 0, slices, 0, 0, 0, 0, 0])));
+        crate::descriptor::record(start + 32, View::Shader(key, Some([56, 4, 5768, 0, 0, 1, 0, 0, 0, 0])));
+        assert!(h.mirror(start).unwrap());
+        assert!(h.mirror(start + 32).unwrap());
+        let EntryDetail::Image(Some(view), _) = *h.backend.capture_descriptor(&heap.heap, 0).2.unwrap() else {
+            panic!("a view of the twin");
+        };
+        assert_eq!((view.format, view.dim), (Format::R16Unorm, Some(ViewDim::D2Array)));
+        assert_eq!(heap.twin_uavs.borrow().get(&0), Some(&key));
+        assert_eq!(heap.depth_srvs.borrow().get(&1), Some(&key));
+        assert!(!heap.twin_srvs.borrow().contains_key(&1));
+        crate::descriptor::forget(key);
+    }
 }
 
 #[test]

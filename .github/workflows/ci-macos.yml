@@ -198,6 +198,8 @@ jobs:
       - name: macOS packaging script regressions (Bash 3.2)
         id: packaging
         run: /bin/bash tools/macos/tests/target-directory.sh
+      - name: run-native.sh keeps its steps out of the game folder
+        run: /bin/bash tools/macos/tests/protect-game-dir.sh
       - name: lift-all.sh cache and recorded settings (no game data)
         run: /bin/bash tools/macos/tests/lift-all.sh
       - name: Clippy, macOS target (allow list may only shrink)

@@ -364,7 +364,9 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
             Err(ShaderError::Unsupported { what: what @ (DIVERGENT_EXCHANGE | SPLIT_LDS), .. })
                 if (eligible && console::retry_reason(what)
                     || (predicate::eligible(parts)
-                        || on(shader_opt::EARLY_ENDS) && predicate::eligible_kept(parts))
+                        || (on(shader_opt::ALL_EARLY_ENDS)
+                            || on(shader_opt::EARLY_ENDS) && walk::ends_early(&parts.native.code))
+                            && predicate::eligible_kept(parts))
                         && predicate::enabled(parts, options))
                     && let Some(lowered) = walked() => return Ok(lowered),
             Err(ShaderError::Unsupported { what, .. })
@@ -464,6 +466,7 @@ fn lower_program_with(
             HwStage::Ps => false,
             _ => bit(shader_opt::OWN_DRAW_CHECKS),
         };
+        lower.s.split_taps = options.split_taps;
         lower.shared_skips.clone_from(&shared_skips);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
@@ -1788,8 +1791,8 @@ impl<'a> Lower<'a> {
             // the title page it starts in, and the title maps the next pages anywhere in the pool
             // (the title's vertex fetch: a root SRV, vertex buffers in 64 KiB pages
             // mapped in descending pool order). Through the page table every access lands where
-            // the title has it. Compute keeps the views: no case seen, and a lookup per access.
-            || (x.zero_copy_memory && x.native.stage != HwStage::Cs);
+            // the title has it.
+            || x.zero_copy_memory;
         let mut console_lanes = console || console_cf;
         let (mut host32, mut halves, mut once, mut refuse) = (false, false, Vec::new(), None);
         let mut paired = false;
@@ -3733,20 +3736,9 @@ impl<'a> Lower<'a> {
                 self.s.inputs.len() - 1
             }
         };
-        let loaded = self.load_input(id, col);
-        // Hardware `POS_W_FLOAT` (`SPI_PS_INPUT_ADDR` bit 11) holds `1 / W` (console shaders
-        // invert it with `v_rcp_f32` to obtain HLSL `SV_Position.w`), whereas DXIL `SV_Position.w`
-        // is `W`.
-        if kind == 3 && col == 3
-            && let Val::I32(w_bits) = loaded
-        {
-            let (entry, i32t, f32t) = (self.s.entry, self.s.t.i32, self.s.t.f32);
-            let w = self.s.m.cast(entry, Cast::Bitcast, w_bits, f32t);
-            let one = self.s.m.f32(1.0f32.to_bits());
-            let rcp_w = self.s.m.bin(entry, Bin::SDiv, one, w);
-            return Val::I32(self.s.m.cast(entry, Cast::Bitcast, rcp_w, i32t));
-        }
-        loaded
+        // `POS_W_FLOAT` (`SPI_PS_INPUT_ADDR` bit 11) is `W`, as DXIL's `SV_Position.w`: the title's
+        // pixel programs use it as the view distance, also where they divide by it (`|z - w| / w`, #1175).
+        self.load_input(id, col)
     }
 
     /// A component of a compute thread or group id, read in the entry block.

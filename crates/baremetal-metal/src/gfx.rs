@@ -13,6 +13,7 @@ use crate::resources::*;
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
+pub(crate) mod title_upscale;
 mod buffer_batch;
 pub(crate) mod fast_order;
 pub use fast_order::{fast_order_at_launch, set_fast_order, set_queue_fence};
@@ -35,6 +36,7 @@ pub use frame_pace::{
     pace_frame_flights, pace_submit_flights,
 };
 pub(crate) mod guest;
+mod lossless_targets;
 mod heap_batch;
 pub(crate) mod placed;
 pub use placed::hold_placed_let_go;
@@ -2894,6 +2896,10 @@ impl ResourceBackend for Metal {
             td.setMipmapLevelCount(d.mips);
         }
         let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
+        if lossless_targets::takes(d) {
+            usage &= !MTLTextureUsage::PixelFormatView;
+            frame_time::count(Metric::TargetsLossless, 1);
+        }
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
             // Atomics on a texture need Metal's `ShaderAtomic` usage. Without it, an atomic on a
@@ -2964,6 +2970,10 @@ impl ResourceBackend for Metal {
         if format != source && !stencil && !castable(t.format, v.format) {
             frame_time::count(Metric::ViewRefused, 1);
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
+        }
+        if format != source && !stencil && lossless_targets::misread_as(&t.tex, format) {
+            frame_time::count(Metric::TargetViewsRefused, 1);
+            return Err(format!("a {:?} view of a losslessly compressed {:?} target", v.format, t.format));
         }
         // Metal asserts (it does not return nil) on a range past the texture, which a
         // title view asks for over a texture we made with fewer levels or layers (one
@@ -3147,6 +3157,10 @@ impl ResourceBackend for Metal {
 
     fn is_texture_view_of(&self, view: &Texture, texture: &Texture) -> bool {
         view.tex.parentTexture().is_some_and(|parent| Retained::as_ptr(&parent) == Retained::as_ptr(&texture.tex))
+    }
+
+    fn texture_size(&self, t: &Texture) -> [usize; 2] {
+        [t.tex.width(), t.tex.height()]
     }
 
     fn texture_id(&self, t: &Texture) -> Option<usize> {
@@ -3635,6 +3649,10 @@ impl Metal {
                     self.encode_upscale(&cb, pass, order);
                     Ok(())
                 }
+                Pass::TitleUpscale(upscale, title) => self.encode_title_upscale(&cb, upscale, order, || {
+                    let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                    self.encode_compute(&cb, title, reader, set_on_queue, order, &mut attached_heaps, None)
+                }),
                 Pass::Structures(prepared) => self.encode_structures(&cb, *prepared, order),
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
@@ -5580,7 +5598,7 @@ fn encode_blit_core(
                 dst_slice,
                 dst_origin,
             } => {
-                if !direct_copy(src.format, dst.format) {
+                if !direct_copy(src.format, dst.format) || lossless_targets::misread_as(&src.tex, dst.tex.pixelFormat()) {
                     let ((sw, sb), (dw, db)) = (src.format.block(), dst.format.block());
                     let bytes = |f: Format, b: usize| if f == Format::D32FloatS8 { 4 } else { b };
                     if bytes(src.format, sb) != bytes(dst.format, db)
@@ -5664,6 +5682,7 @@ fn encode_blit_core(
                 texture,
                 color,
                 mip,
+                slice,
                 stencil,
                 to_texture,
                 size: sz,
@@ -5687,8 +5706,8 @@ fn encode_blit_core(
                 };
                 let region = [sz[0], sz[1], 1];
                 if color.tex.pixelFormat() != color_format
-                    || !fits_region(&texture.tex, *mip, 0, [0; 3], region)
-                    || !fits_region(&color.tex, *mip, 0, [0; 3], region)
+                    || !fits_region(&texture.tex, *mip, *slice, [0; 3], region)
+                    || !fits_region(&color.tex, *mip, *slice, [0; 3], region)
                     || *row_pitch < sz[0] * texel
                     || *row_pitch % texel != 0
                 {
@@ -5707,10 +5726,10 @@ fn encode_blit_core(
                 // SAFETY: validated above.
                 unsafe {
                     e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                        src, 0, *mip, origin([0; 3]), whole, scratch, 0, *row_pitch, bytes, src_options,
+                        src, *slice, *mip, origin([0; 3]), whole, scratch, 0, *row_pitch, bytes, src_options,
                     );
                     e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                        scratch, 0, *row_pitch, bytes, whole, dst, 0, *mip, origin([0; 3]), dst_options,
+                        scratch, 0, *row_pitch, bytes, whole, dst, *slice, *mip, origin([0; 3]), dst_options,
                     );
                 };
             }

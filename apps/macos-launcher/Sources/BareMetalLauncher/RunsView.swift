@@ -1,6 +1,31 @@
 import SwiftUI
 
+/// What the game does now, and the games before.
 struct RunsView: View {
+    @Environment(AppModel.self) private var model
+    @State private var earlier = false
+
+    var body: some View {
+        if model.runner.state == .idle {
+            HistoryView()
+        } else {
+            VStack(spacing: 0) {
+                Picker("Show", selection: $earlier) {
+                    Text("This Game").tag(false)
+                    Text("Earlier Games").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .padding(10)
+                Divider()
+                if earlier { HistoryView() } else { RunPanel() }
+            }
+        }
+    }
+}
+
+struct HistoryView: View {
     @Environment(AppModel.self) private var model
     @State private var selection: RunRecord.ID?
     @State private var summary = ""
@@ -162,7 +187,7 @@ struct RunsView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 8)
                         } else {
-                            LogView(lines: summary.components(separatedBy: "\n"), minHeight: 260)
+                            LogView(lines: summary.components(separatedBy: "\n"), height: 260, opensAtEnd: false)
                         }
                     }
                 }

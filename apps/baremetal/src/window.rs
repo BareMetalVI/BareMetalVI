@@ -274,6 +274,10 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
         let layer = layer.cast::<AnyObject>();
         let _: () = msg_send![layer, setFrame: rect];
         let _: () = msg_send![layer, setAutoresizingMask: 18u32]; // width and height sizable
+        // Black bars, never a stretched picture, where the window has another shape.
+        let _: () = msg_send![layer, setContentsGravity: &*NSString::from_str("resizeAspect")];
+        let black: Retained<AnyObject> = msg_send![class!(NSColor), blackColor];
+        let _: () = msg_send![&*window, setBackgroundColor: &*black];
         let _: () = msg_send![view, setLayer: layer];
         let _: () = msg_send![view, setWantsLayer: Bool::YES];
         let _: () = msg_send![&*window, center];
@@ -1005,6 +1009,12 @@ impl HudCorner {
     }
 }
 
+/// For the Settings window: whether what starts another program is refused.
+#[unsafe(no_mangle)]
+extern "C" fn bm_program_locked() -> std::ffi::c_int {
+    baremetal_platform::lock::alone().into()
+}
+
 unsafe extern "C" {
     fn bm_settings_take_hud_change() -> std::ffi::c_int;
     fn bm_settings_take_hud_minimal_change() -> std::ffi::c_int;
@@ -1015,7 +1025,7 @@ unsafe extern "C" {
     fn bm_settings_set_silent_mode_state(enabled: std::ffi::c_int, can_change: std::ffi::c_int);
     fn bm_stats_attach(window: *const AnyObject) -> *mut AnyObject;
     fn bm_stats_sample_host(layer: *mut AnyObject, stats: *mut HostStats);
-    fn bm_stats_update(view: *mut AnyObject, fps: f64, host: *const HostStats);
+    fn bm_stats_update(view: *mut AnyObject, fps: f64, shown_fps: f64, host: *const HostStats);
     fn bm_stats_set_minimal(view: *mut AnyObject, minimal: std::ffi::c_int);
     fn bm_stats_set_position(view: *mut AnyObject, corner: std::ffi::c_int);
     fn bm_frame_time_attach(window: *const AnyObject) -> *mut AnyObject;
@@ -1191,7 +1201,8 @@ unsafe fn event_loop(
                         std::ptr::null()
                     };
                     if let (true, Some(view)) = (hud_visible, hud) {
-                        bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0), host_update);
+                        let shown_fps = sample.shown_fps.unwrap_or(f64::NAN);
+                        bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0), shown_fps, host_update);
                     }
                     if let (true, Some(view)) = (frame_time_visible, frame_time_overlay) {
                         bm_frame_time_update(view.as_ptr(), sample.average_ms(), sample.reported_worst_ms());

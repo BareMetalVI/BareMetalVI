@@ -594,6 +594,12 @@ fn a_reset_drops_the_history() {
     );
 }
 
+/// Every program that runs on Apple silicon is signed, a test by its linker.
+#[test]
+fn a_test_is_signed() {
+    assert!(signed());
+}
+
 #[test]
 fn mismatches_are_named() {
     let read = MTLTextureUsage::ShaderRead;

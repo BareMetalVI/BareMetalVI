@@ -23,6 +23,8 @@ pub struct Notes {
     pub every_way: bool,
     /// It checks its buffer reads itself, all but these.
     pub own_checks: Option<Vec<FixedReads>>,
+    /// The dwords a texel takes between the two programs of `Options::split_taps`; 0 where it is none of them.
+    pub split_taps: u32,
 }
 
 impl Notes {
@@ -33,12 +35,12 @@ impl Notes {
         let word = |n: usize| u32_at(part.data, 4 * n).unwrap_or(0);
         let fixed = |n| FixedReads { slot: word(n) as u8, entry: word(n + 1), bytes: word(n + 2) };
         let own_checks = (word(0) & 2 != 0).then(|| (1..part.data.len() / 4).step_by(3).map(fixed).collect());
-        Notes { every_way: word(0) & 1 != 0, own_checks }
+        Notes { every_way: word(0) & 1 != 0, own_checks, split_taps: word(0) >> 8 }
     }
 
-    /// The part's data: a dword of flags, then three dwords for each view.
+    /// The part's data: a dword of flags and of [`Notes::split_taps`] (from bit 8), then three dwords for each view.
     pub(crate) fn data(&self) -> Option<Vec<u8>> {
-        let flags = u32::from(self.every_way) | u32::from(self.own_checks.is_some()) << 1;
+        let flags = u32::from(self.every_way) | u32::from(self.own_checks.is_some()) << 1 | self.split_taps << 8;
         let fixed = self.own_checks.iter().flatten().flat_map(|r| [u32::from(r.slot), r.entry, r.bytes]);
         (flags != 0).then(|| std::iter::once(flags).chain(fixed).flat_map(u32::to_le_bytes).collect())
     }
@@ -511,7 +513,7 @@ mod tests {
             (false, Some(Vec::new()), Some(4)),
             (true, Some(two), Some(28)),
         ] {
-            let notes = Notes { every_way, own_checks };
+            let notes = Notes { every_way, own_checks, split_taps: 5 * u32::from(every_way) };
             let data = notes.data();
             assert_eq!(data.as_ref().map(Vec::len), bytes);
             let parts: Vec<_> = data.iter().map(|data| (b"PRIV", &data[..])).collect();

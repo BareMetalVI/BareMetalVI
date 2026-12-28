@@ -774,7 +774,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     #[cfg(target_os = "macos")]
     pub(super) held_late: Option<Vec<super::textures::bake::held_late::Sent<B>>>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
-    pub(super) hot_keys: Vec<usize>,
+    pub(super) hot_keys: super::textures::key_list::KeyList,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
     pub(super) hot_cursor: usize,
     /// The frame the probes last ran in and the time they took in it (`BAREMETAL_PROBE_PER_FRAME`).
@@ -785,7 +785,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     #[cfg(target_os = "macos")]
     pub(super) write_audit: super::textures::write_watch::Audit,
     /// Keys of textures whose last upload was blank, probed after `hot_keys` until written.
-    pub(super) blank_keys: Vec<usize>,
+    pub(super) blank_keys: super::textures::key_list::KeyList,
     pub(super) blank_cursor: usize,
     /// Keys of UI glyph/alpha atlases (`Tracked::is_glyph_cache` or `is_blank_glyph_cache`),
     /// probed whole at most once per frame (#229).
@@ -1033,13 +1033,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             held_ready: (Vec::new(), std::time::Instant::now()),
             #[cfg(target_os = "macos")]
             held_late: (baremetal_core::switches::VALUE_EVENTS.value().trim() == "verify").then(Vec::new),
-            hot_keys: Vec::new(),
+            hot_keys: Default::default(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
             probe_round_frame: u64::MAX,
             #[cfg(target_os = "macos")]
             write_audit: Default::default(),
-            blank_keys: Vec::new(),
+            blank_keys: Default::default(),
             blank_cursor: 0,
             glyph_keys: Vec::new(),
             #[cfg(target_os = "macos")]

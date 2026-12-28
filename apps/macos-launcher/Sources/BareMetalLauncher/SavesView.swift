@@ -1,5 +1,57 @@
 import SwiftUI
 
+/// The saves: copy them, put a copy back, or play with other ones.
+struct SavesPage: View {
+    @Environment(AppModel.self) private var model
+    @State private var chosen: SaveBackup?
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent {
+                    Button("Back Up Now") { model.backUpSaves() }
+                } label: {
+                    Label("Back up your saves", systemImage: "square.and.arrow.down").font(.headline)
+                    Text("Makes a copy of everything you have reached in the game. It stays on this Mac.")
+                }
+                .padding(.vertical, 4)
+                if let message = model.backupMessage { Label(message, systemImage: "info.circle") }
+                if model.runner.isActive { Label("Close the game first.", systemImage: "pause.circle") }
+            }
+            Section("Your backups") {
+                if model.backups.isEmpty { Text("No backup yet.").foregroundStyle(.secondary) }
+                ForEach(model.backups) { backup in
+                    LabeledContent {
+                        Button("Show", systemImage: "folder") { Panels.reveal(backup.folder) }.labelStyle(.iconOnly).help("Show in Finder")
+                        Button("Restore…") { chosen = backup }.disabled(model.runner.isActive)
+                    } label: {
+                        Text(backup.date.shortText)
+                        if backup.beforeRestore { Text("Made by itself before a restore") }
+                    }
+                }
+            }
+            Section("Which save you play") {
+                LabeledContent {
+                    Button("Change…") { model.openSaves() }.disabled(model.runner.isActive || model.settings.gameFolder == nil)
+                } label: {
+                    Label(model.settings.selectedSaveProfile?.name ?? "Your usual saves", systemImage: "folder").font(.headline)
+                    Text("You can add a save from another place and play with it.")
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { model.loadBackups() }
+        .onChange(of: model.runner.isActive) { model.backupMessage = nil }
+        .alert("Go back to this backup?", isPresented: Binding(get: { chosen != nil }, set: { if !$0 { chosen = nil } }), presenting: chosen) { backup in
+            Button("Cancel", role: .cancel) {}
+            Button("Restore") { model.restore(backup) }
+        } message: { backup in
+            Text("You play on from \(backup.date.shortText). Your saves of now are backed up first, so nothing is lost.")
+        }
+    }
+}
+
 struct SavesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -9,7 +61,7 @@ struct SavesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(pendingFolder == nil ? "Select Save" : "Add Save")
+            Text(pendingFolder == nil ? "Which save do you want to play?" : "Add Save")
                 .font(.title2.weight(.semibold))
 
             if let folder = pendingFolder {
@@ -18,11 +70,11 @@ struct SavesView: View {
                     .onAppear { nameFocused = true }
                 folderPath(folder)
             } else {
-                Text(model.runner.isActive ? "Stop the current run to switch saves." :
-                        "Play uses this selection for saves and your usual folder for other game data.")
+                Text(model.runner.isActive ? "Close the game to change the save." :
+                        "Choose the save you want to play with.")
                     .foregroundStyle(.secondary)
                 List {
-                    row("Usual Save Folder", folder: model.settings.dataDirectory, profile: nil)
+                    row("Your usual saves", folder: model.settings.dataDirectory, profile: nil)
                     ForEach(model.settings.data.saveProfiles) { profile in
                         row(profile.name, folder: profile.folder, profile: profile)
                     }

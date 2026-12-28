@@ -138,6 +138,8 @@ pub struct Metal {
     pub(crate) metalfx: std::cell::RefCell<crate::gfx::metalfx_check::Check>,
     /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
     pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
+    /// `BAREMETAL_FSR4`, in place of the title's own upscaler.
+    pub(crate) title_upscale: std::cell::RefCell<crate::gfx::title_upscale::State>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// Pipeline state pointers of the programs of `BAREMETAL_COMPUTE_BARRIER_AFTER`.
     pub(crate) barrier_after: std::cell::RefCell<Vec<usize>>,
@@ -858,6 +860,7 @@ impl Metal {
             structures: Default::default(),
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
+            title_upscale: Default::default(),
             pipe_names: Default::default(),
             barrier_after: Default::default(),
             checked_twice: Default::default(),

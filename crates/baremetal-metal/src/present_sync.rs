@@ -76,6 +76,12 @@ pub fn set_window_screen(full: bool, refresh: f64, step: f64) {
     }
 }
 
+/// The shortest refresh of the window's screen, in seconds; `None` without a window.
+pub(crate) fn refresh() -> Option<f64> {
+    let screen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).screen;
+    screen.map(|s| s.refresh).filter(|refresh| *refresh > 0.0)
+}
+
 /// Pictures per log line.
 const LOG_EVERY: u32 = 128;
 

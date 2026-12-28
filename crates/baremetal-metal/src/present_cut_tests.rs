@@ -99,6 +99,29 @@ fn another_scene_is_a_cut_and_the_real_picture_is_held() {
     assert!(read(&m, &q, &out2).iter().all(|&p| p == 7));
 }
 
+/// By the title's motion a turn is no cut; another scene is one whatever the motion, and so is a motion longer than the
+/// picture.
+#[test]
+fn a_fast_pan_along_its_motion_is_no_cut() {
+    let Some((m, q)) = gpu() else { return };
+    let det = CutDetector::new(&m.dev).unwrap();
+    let (a, b, other) = (blobs(&m, &q, 0.0), blobs(&m, &q, 60.0), blocks(&m, &q));
+    let along = |older: &Tex, newer: &Tex, x: f32| {
+        let v = motion(&m, &q, SIZE, |_, _| [x, 0.0]);
+        let cb = q.commandBuffer().unwrap();
+        det.luma(&cb, newer, 0).unwrap();
+        det.along(&cb, [newer, older, &v], 0).unwrap();
+        det.compare(&cb, 0).unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+        det.diff(0)
+    };
+    let d = [along(&a, &b, -60.0), along(&a, &b, 0.0), along(&a, &other, -60.0), along(&a, &b, -400.0)];
+    eprintln!("pan 60 px along its motion, without, another scene, a motion longer than the picture: {d:.4?}");
+    assert!(d[0] < 0.03 && d[1..].iter().all(|&d| d > CUT), "{d:?}");
+}
+
 /// The two slots: each frame writes its own luminance and difference, so the one read a frame
 /// later is still there.
 #[test]
@@ -148,7 +171,7 @@ fn a_standing_shadow_has_no_second_edge_at_the_bottom() {
     let mut kept = |older: &Tex, motion: &Tex, slot: usize| {
         let out = picture(&m, &q, SIZE, made);
         let cb = q.commandBuffer().unwrap();
-        det.hold(&cb, &newer, &out, Some(LowerEdge { older, motion, slot, road: false })).unwrap();
+        det.hold(&cb, &newer, &out, Some(LowerEdge { older, newer: &newer, motion, part: 1.0, slot: Some(slot), road: false })).unwrap();
         cb.commit();
         cb.waitUntilCompleted();
         assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
@@ -307,7 +330,7 @@ fn a_fast_road_at_the_lower_edge() {
         let mut drawn = |road| {
             let out = picture(&m, &q, SHOWN, |x, y| made[y * SHOWN[0] + x]);
             let cb = q.commandBuffer().unwrap();
-            let edge = LowerEdge { older: &pictures[0], motion: &motion, slot: road as usize, road };
+            let edge = LowerEdge { older: &pictures[0], newer: &pictures[1], motion: &motion, part: 1.0, slot: Some(road as usize), road };
             det.hold(&cb, &pictures[1], &out, Some(edge)).unwrap();
             cb.commit();
             cb.waitUntilCompleted();
@@ -435,7 +458,7 @@ fn shown_pictures_are_made_again() {
                 let mut ms = 0.0f64;
                 for _ in 0..3 {
                     let cb = q.commandBuffer().unwrap();
-                    let edge = LowerEdge { older: &real[1], motion: &motions[1], slot: road as usize, road };
+                    let edge = LowerEdge { older: &real[1], newer: &real[2], motion: &motions[1], part: 1.0, slot: Some(road as usize), road };
                     if road { det.hold(&cb, &real[2], &output, Some(edge)) } else { det.hold(&cb, &real[2], &out, Some(edge)) }.unwrap();
                     cb.commit();
                     cb.waitUntilCompleted();

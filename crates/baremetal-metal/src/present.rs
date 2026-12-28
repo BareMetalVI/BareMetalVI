@@ -14,7 +14,7 @@ use crate::present_defer::{Pair, Request, Spares, instant};
 use crate::present_interp::{dump, present_lag, when_done};
 use crate::present_pair::{Mode, Spacing};
 pub use crate::present_interp::{
-    dump_generated_before, dump_next_generated, generated_shown, set_beside, set_interpolation, takes_frame_inputs,
+    dump_generated_before, dump_next_generated, generated_shown, set_beside, set_factor, set_interpolation, set_made_size, takes_frame_inputs,
 };
 use crate::present_sync;
 pub use crate::present_cut::{set_lower_edge, set_road_edge};
@@ -409,8 +409,8 @@ impl PresentBackend for Metal {
                     None => requests.recv().map_err(|_| Disconnected),
                     Some(at) => requests.recv_timeout(at.saturating_duration_since(std::time::Instant::now())),
                 };
-                // The pictures that go on screen now, in this order: the generated one of a pair,
-                // with how long it is to stand, or the real one.
+                // The pictures that go on screen now, in this order: a generated one of a pair,
+                // its place among them and how long it is to stand, or the real one.
                 let mut shown = Vec::new();
                 match request {
                     Ok(Request::Acquire(wanted)) => {
@@ -424,22 +424,20 @@ impl PresentBackend for Metal {
                             baremetal_platform::thread::set_real_time();
                         }
                         let now = std::time::Instant::now();
-                        let (before, stands) = spacing.finished(pair.clone(), instant(done), now, pair.generated);
+                        let (before, stands) = spacing.finished(pair.clone(), instant(done), now, pair.made);
                         shown.extend(before.map(|pair| (pair, None)));
-                        if stands.is_some() {
-                            shown.push((pair, stands));
-                        } else if pair.generated {
-                            pair.screen.left_out.fetch_add(1, Ordering::Relaxed);
-                        }
+                        let screen = pair.screen.clone();
+                        shown.extend(stands.map(|stands| (pair, Some((0, stands)))));
+                        screen.left_out.fetch_add(std::mem::take(&mut spacing.left_out), Ordering::Relaxed);
                     }
-                    Err(Timeout) => shown.extend(spacing.real(std::time::Instant::now()).map(|pair| (pair, None))),
+                    Err(Timeout) => shown.extend(spacing.next(std::time::Instant::now())),
                     Err(Disconnected) => break,
                 }
-                for (pair, stands) in shown {
+                for (pair, made) in shown {
                     // A hidden window shows nothing, and macOS may keep its drawables back.
                     if !HIDDEN.load(Ordering::Relaxed) {
                         let drawable = acquire(pair.hdr).ok().flatten();
-                        pair.show(drawable.as_ref().map(|d| &*d.0), stands);
+                        pair.show(drawable.as_ref().map(|d| &*d.0), made);
                     }
                 }
             }
@@ -676,7 +674,7 @@ impl Metal {
         let size = surface.layer.drawableSize();
         let size = [size.width as usize, size.height as usize];
         let format = if hdr { MTLPixelFormat::BGR10A2Unorm } else { surface.sdr_format };
-        let Some(spare) = surface.spares.borrow_mut().take(&self.dev, size, format) else {
+        let Some(spare) = surface.spares.borrow_mut().take(&self.dev, size, format, interp.factor()) else {
             interp.waited = true;
             return Ok(false);
         };
@@ -706,24 +704,26 @@ impl Metal {
             None => interp.buffer(&queue.0).ok_or("no command buffer")?,
         };
         let made = aside.as_ref().map_or(&cb, |[_, own]| own);
-        self.draw_planes(surface, &cb, &spare.pictures[1], &src, &over)?;
-        let generated = interp.output().filter(|_| ready).cloned();
-        if let Some(generated) = &generated {
+        let target = spare.pictures.last().ok_or("no textures")?.clone();
+        self.draw_planes(surface, &cb, &target, &src, &over)?;
+        let generated = if ready { std::mem::take(&mut interp.made) } else { Vec::new() };
+        if !generated.is_empty() {
             if let (Some((_, premultiplied)), Some(layer)) = (layer, interp.layer.take()) {
                 let by = if *premultiplied { MTLBlendFactor::One } else { MTLBlendFactor::SourceAlpha };
                 over.insert(0, (layer, by));
             }
-            self.draw_planes(surface, made, &spare.pictures[0], generated, &over)?;
+            for (generated, to) in generated.iter().zip(&spare.pictures) {
+                self.draw_planes(surface, made, to, generated, &over)?;
+            }
             for stem in interp.dumped.drain(..) {
-                dump(made, &[("shown", &*spare.pictures[0]), ("shown-next", &*spare.pictures[1])], &stem);
+                dump(made, &[("shown", &*spare.pictures[0]), ("shown-next", &*target)], &stem);
             }
         }
-        let target = spare.pictures[1].clone();
         let probe = if counting_green() { probe_pixels(self, &cb, &target) } else { None };
         let pair = std::sync::Arc::new(Pair {
             spare,
             frame: interp.counters().real,
-            generated: generated.is_some(),
+            made: generated.len(),
             hdr,
             pipeline: pipeline(self, surface, format, None)?,
             queue: copies,

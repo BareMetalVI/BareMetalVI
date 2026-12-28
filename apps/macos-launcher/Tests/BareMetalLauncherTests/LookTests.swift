@@ -44,42 +44,32 @@ final class GameArtTests: XCTestCase {
     }
 
     @MainActor
-    func testBackgroundStylesPreferXbsSplashSupportGradientAndCustomImage() async throws {
+    func testBackgroundIsTheGradientOrTheOwnPictureNeverTheGames() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bm-art-test-\(UUID().uuidString)", isDirectory: true)
         let assetsDir = dir.appendingPathComponent("Assets", isDirectory: true)
         try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let configSplashURL = dir.appendingPathComponent("other_splash.png")
         let xbsSplashURL = assetsDir.appendingPathComponent("xbs_splash.png")
-        let logoURL = dir.appendingPathComponent("logo.png")
         let customURL = dir.appendingPathComponent("custom.png")
-        try writePNG(color: .blue, width: 16, height: 9, to: configSplashURL)
         try writePNG(color: .purple, width: 24, height: 14, to: xbsSplashURL)
-        try writePNG(color: .green, width: 12, height: 12, to: logoURL)
         try writePNG(color: .red, width: 32, height: 18, to: customURL)
 
         let config = """
         <Game>
-          <ShellVisuals DefaultDisplayName="Test Title" SplashScreenImage="other_splash.png" Square150x150Logo="logo.png" BackgroundColor="#112233" />
+          <ShellVisuals DefaultDisplayName="Test Title" SplashScreenImage="Assets/xbs_splash.png" BackgroundColor="#112233" />
         </Game>
         """
         try config.write(to: dir.appendingPathComponent("MicrosoftGame.config"), atomically: true, encoding: .utf8)
 
-        // Default style is gameSplash, which prefers xbs_splash.png from the game folder.
-        XCTAssertEqual(SettingsData().backgroundStyle, .gameSplash)
-        let gameSplash = await GameArt.load(gameFolder: dir, style: .gameSplash, customImage: customURL)
-        XCTAssertFalse(gameSplash.customBackgroundFailed)
-        XCTAssertEqual(gameSplash.displayName, "Test Title")
-        XCTAssertNotNil(gameSplash.logo)
-        XCTAssertEqual(gameSplash.background?.size, NSSize(width: 24, height: 14))
+        // The default is the gradient, also with a picture of the game in its folder.
+        XCTAssertEqual(SettingsData().backgroundStyle, .gradient)
 
         // Gradient mode returns nil background while keeping title metadata.
         let gradient = await GameArt.load(gameFolder: dir, style: .gradient, customImage: customURL)
         XCTAssertNil(gradient.background)
         XCTAssertFalse(gradient.customBackgroundFailed)
         XCTAssertEqual(gradient.displayName, "Test Title")
-        XCTAssertNotNil(gradient.logo)
 
         // Custom mode loads the custom image.
         let withCustom = await GameArt.load(gameFolder: dir, style: .custom, customImage: customURL)
@@ -92,19 +82,10 @@ final class GameArtTests: XCTestCase {
         XCTAssertTrue(brokenCustom.customBackgroundFailed)
         XCTAssertNil(brokenCustom.background)
 
-        // Removing xbs_splash.png falls back to SplashScreenImage from MicrosoftGame.config.
-        try FileManager.default.removeItem(at: xbsSplashURL)
-        let fallbackSplash = await GameArt.load(gameFolder: dir, style: .gameSplash, customImage: nil)
-        XCTAssertEqual(fallbackSplash.background?.size, NSSize(width: 16, height: 9))
-
-        // AppModel.loadArt() switches cleanly across all three styles.
+        // AppModel.loadArt() switches cleanly across both styles.
         let model = AppModel(settings: SettingsStore(persisting: false))
         model.settings.data.gameFolder = dir.path
         model.settings.data.backgroundImage = customURL.path
-        model.settings.data.backgroundStyle = .gameSplash
-        await model.loadArt()
-        XCTAssertEqual(model.art.background?.size, NSSize(width: 16, height: 9))
-
         model.settings.data.backgroundStyle = .gradient
         await model.loadArt()
         XCTAssertNil(model.art.background)
@@ -113,10 +94,13 @@ final class GameArtTests: XCTestCase {
         await model.loadArt()
         XCTAssertEqual(model.art.background?.size, NSSize(width: 32, height: 18))
 
-        // Legacy settings JSON without backgroundStyle defaults to custom if backgroundImage is set, else gameSplash.
+        // Legacy settings JSON without backgroundStyle defaults to custom if backgroundImage is set, else the gradient.
+        // A choice of the game's picture saved by an older launcher becomes the gradient too.
         let legacyWithCustom = try JSONDecoder().decode(SettingsData.self, from: Data(#"{"backgroundImage":"/tmp/a.png"}"#.utf8))
         XCTAssertEqual(legacyWithCustom.backgroundStyle, .custom)
         let legacyDefault = try JSONDecoder().decode(SettingsData.self, from: Data("{}".utf8))
-        XCTAssertEqual(legacyDefault.backgroundStyle, .gameSplash)
+        XCTAssertEqual(legacyDefault.backgroundStyle, .gradient)
+        let legacySplash = try JSONDecoder().decode(SettingsData.self, from: Data(#"{"backgroundStyle":"game-splash"}"#.utf8))
+        XCTAssertEqual(legacySplash.backgroundStyle, .gradient)
     }
 }

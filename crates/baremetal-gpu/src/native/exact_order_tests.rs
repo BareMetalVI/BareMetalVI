@@ -183,6 +183,45 @@ fn a_dispatch_moves_up_to_those_it_needs_nothing_from() {
     }
 }
 
+/// The title's upscaler is a pass of its own with `BAREMETAL_FSR4`, in its place, and brings its own
+/// dispatch for what FSR 4 cannot make. Without the switch nothing is cut.
+#[test]
+fn the_titles_upscaler_is_a_pass_of_its_own() {
+    use super::super::title_upscale::FORCED as FSR4;
+    let s = Scene::new();
+    let mut l = NativeList::default();
+    s.copy(&mut l, 0, 1);
+    l.barrier_of(Title);
+    let role = Some(crate::native::frame_inputs::Role::Upscale);
+    s.bind(&mut l, &pso(Binding { role, ..copy() }), 2, 0);
+    l.dispatch(1, 1, 1).unwrap();
+    l.barrier_of(Title);
+    s.copy(&mut l, 3, 2);
+    let passes = |asked| {
+        FSR4.set(asked);
+        let queue = s.host.backend.create_queue().unwrap();
+        s.host.execute(&queue, &[&l], &[], &[]).unwrap();
+        FSR4.set(None);
+        s.host.backend.captured_passes.take()
+    };
+    let off = passes(None);
+    let [CapturedPass::Compute(all)] = &off[..] else {
+        panic!("one pass: {off:?}")
+    };
+    for (asked, why) in [((true, false), "no colour"), ((false, false), "")] {
+        let on = passes(Some(asked));
+        let [CapturedPass::Compute(a), CapturedPass::TitleUpscale(Some(said), b), CapturedPass::Compute(c)] = &on[..] else {
+            panic!("three passes: {on:?}")
+        };
+        assert_eq!(*said, why);
+        let same = |found: &[CapturedDispatch], of: &CapturedDispatch| {
+            // A pass of its own waits by itself.
+            matches!(found, [one] if CapturedDispatch { barrier_before: of.barrier_before, ..one.clone() } == *of)
+        };
+        assert!(same(a, &all[0]) && same(b, &all[1]) && same(c, &all[2]), "{on:?} for {all:?}");
+    }
+}
+
 /// The same bytes at another address are the same bytes.
 #[test]
 fn a_dispatch_waits_for_a_write_at_another_address_of_the_memory() {

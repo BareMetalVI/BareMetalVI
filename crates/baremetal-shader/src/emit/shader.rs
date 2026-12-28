@@ -157,6 +157,8 @@ pub(crate) struct Shader {
     pub tested_legacy_mul: bool,
     /// Give the program range checks of its own when finishing (`bitcode/own_checks.rs`).
     pub own_checks: bool,
+    /// Make this part of a filter that works on the texels round each pixel (`bitcode/split_taps.rs`).
+    pub split_taps: Option<super::Part>,
     /// The heap indices of what lies at a fixed place in one of the title's tables: root parameter and entry.
     pub table_views: crate::structure::Map<V, (u8, u32)>,
     /// Root CBVs read, by root parameter index, with their handles.
@@ -257,6 +259,7 @@ impl Shader {
             loose_legacy_mul: false,
             tested_legacy_mul: false,
             own_checks: false,
+            split_taps: None,
             table_views: Default::default(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
@@ -709,6 +712,16 @@ impl Shader {
         if self.own_checks && self.memory.is_some() == draw {
             self.notes.own_checks = self.m.own_checks((!draw).then_some(&self.table_views));
             if self.notes.own_checks.is_some() { self.flags |= flags::RAW_BUFFERS; }
+        }
+        if let Some(part) = self.split_taps && self.mesh.is_none() && self.threads.is_some() {
+            let read = part == super::Part::Read;
+            let store = if read { self.root_srv_handle(super::TAPS_SLOT) } else { self.root_uav_handle(super::TAPS_SLOT) };
+            match self.m.split_taps(part, store) {
+                Some((words, _)) => self.notes.split_taps = words,
+                None if read => { self.root_srvs.pop(); }
+                None => { self.root_uavs.pop(); }
+            }
+            debug_assert!(self.m.values_dominate_uses());
         }
         // The instruction graph is final. Adding metadata below can still retain globals.
         let plan = self.m.plan();

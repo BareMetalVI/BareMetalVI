@@ -245,12 +245,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.verify_blank();
         }
         let mut change = Vec::new();
-        for _ in 0..LOOKS.min(self.blank_keys.len()) {
+        let listed = self.blank_keys.now().len();
+        for _ in 0..LOOKS.min(listed) {
             if change.len() == AT_ONCE {
                 break;
             }
-            self.blank_share.at = (self.blank_share.at + 1) % self.blank_keys.len();
-            let key = self.blank_keys[self.blank_share.at];
+            self.blank_share.at = (self.blank_share.at + 1) % listed;
+            let key = self.blank_keys.now()[self.blank_share.at];
             if self.blank_share.sharing.contains_key(&key) {
                 continue;
             }
@@ -336,8 +337,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 Err(TryRecvError::Disconnected) => {}
             }
         }
-        let n = self.blank_keys.len();
-        let next = (0..READ.min(n)).map(|i| self.blank_keys[(self.blank_share.at + i) % n]);
+        let blank = self.blank_keys.now();
+        let n = blank.len();
+        let next = (0..READ.min(n)).map(|i| blank[(self.blank_share.at + i) % n]);
         let keys: Vec<_> = next
             .filter(|key| self.blank_share.sharing.contains_key(key))
             .filter_map(|key| {

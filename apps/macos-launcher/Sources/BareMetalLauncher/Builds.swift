@@ -16,6 +16,8 @@ struct BuildInfo: Identifiable, Hashable {
     var sourceSupportsArm64: Bool
     /// run-native.sh of this checkout knows `--hardware-rays`.
     var hasHardwareRays = false
+    /// run-native.sh of this checkout starts another size from the translation that is there.
+    var reusesTranslation = false
     var managed: Bool
 
     var name: String { path.lastPathComponent }
@@ -159,7 +161,8 @@ final class BuildStore {
             commitDate: parts.count > 1 ? ISO8601DateFormatter().date(from: parts[1]) : nil,
             arm64Built: mtime("target/release/baremetal"),
             sourceSupportsArm64: runNative.contains("default_lift_dir"),
-            hasHardwareRays: runNative.contains("--hardware-rays"), managed: managed)
+            hasHardwareRays: runNative.contains("--hardware-rays"),
+            reusesTranslation: runNative.contains("Starting from the lift with other settings"), managed: managed)
     }
 
     func loadBranches(repository: URL) async {

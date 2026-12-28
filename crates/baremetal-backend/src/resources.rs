@@ -483,6 +483,10 @@ pub trait ResourceBackend: ComputeBackend {
     fn is_texture_view_of(&self, _view: &Self::Texture, _texture: &Self::Texture) -> bool {
         false
     }
+    /// Its width and height; none the backend can't tell.
+    fn texture_size(&self, _t: &Self::Texture) -> [usize; 2] {
+        [0; 2]
+    }
     /// What `t` shares with every view of the same texture and with nothing else. `None` when its
     /// texels are title memory, which other work reaches under other names, or the backend can't tell.
     fn texture_id(&self, _t: &Self::Texture) -> Option<usize> {
@@ -1016,12 +1020,13 @@ pub enum BlitOp<'a, B: ResourceBackend + ?Sized> {
         row_pitch: usize,
         slice_pitch: usize,
     },
-    /// One mip at slice 0 between a depth texture and its writable colour twin.
+    /// One mip of one array slice between a depth texture and its writable colour twin.
     /// The backend supplies scratch storage for the plane's packed rows.
     CopyDepthPlane {
         texture: &'a B::Texture,
         color: &'a B::Texture,
         mip: usize,
+        slice: usize,
         stencil: bool,
         to_texture: bool,
         size: [usize; 2],
@@ -1088,6 +1093,37 @@ pub struct UpscalePass<T> {
     pub left_out: bool,
 }
 
+/// The title's own temporal upscaler, whose picture FSR 4 can make instead (`BAREMETAL_FSR4`).
+pub struct TitleUpscale<B: GraphicsBackend + ?Sized> {
+    /// What it reads and writes, or why FSR 4 cannot make this picture.
+    pub parts: Result<UpscaleParts<B>, &'static str>,
+    /// Whether FSR 4's picture is wanted, not the title's.
+    pub shown: bool,
+    /// Whether both are made, so that each keeps its history.
+    pub both: bool,
+}
+
+/// The textures and numbers of a [`TitleUpscale`]. Depth is reversed, motion in render pixels.
+pub struct UpscaleParts<B: GraphicsBackend + ?Sized> {
+    pub color: std::rc::Rc<B::Texture>,
+    pub depth: std::rc::Rc<B::Texture>,
+    pub motion: std::rc::Rc<B::Texture>,
+    /// One texel; the exposure is `exposure_line[0]` times it, plus `exposure_line[1]`.
+    pub exposure: std::rc::Rc<B::Texture>,
+    pub exposure_line: [f32; 2],
+    pub output: std::rc::Rc<B::Texture>,
+    /// What it reads in the next frame: its last output, and its locks if it keeps any.
+    pub history: std::rc::Rc<B::Texture>,
+    pub locks: Option<std::rc::Rc<B::Texture>>,
+    /// Two floats: what the colour is multiplied by, and what the output is.
+    pub factors: (std::rc::Rc<B::Buffer>, *const u8),
+    /// The two floats `jitter` was read from.
+    pub jitter_at: (std::rc::Rc<B::Buffer>, *const u8),
+    /// Where in its pixel the picture was sampled, from the middle, in render pixels.
+    pub jitter: [f32; 2],
+    pub reset: bool,
+}
+
 /// What a frame interpolation takes of a frame besides the picture presented
 /// (`BAREMETAL_PRESENT_INTERPOLATION=scene`).
 #[derive(Clone)]
@@ -1108,6 +1144,8 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
     Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
     Upscale(&'a UpscalePass<std::rc::Rc<B::Texture>>),
+    /// The title's own upscaler: the dispatch, and what FSR 4 needs to stand in for it.
+    TitleUpscale(&'a TitleUpscale<B>, &'a [Dispatch<'a, B>]),
     /// What [`GraphicsBackend::prepare_structures`] made.
     Structures(&'a dyn std::any::Any),
     Render(RenderPass<'a, B>),

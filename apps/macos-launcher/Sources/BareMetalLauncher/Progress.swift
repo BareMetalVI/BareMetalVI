@@ -7,19 +7,50 @@ struct LongStart: Equatable {
     /// This version has not reached the world with these settings yet: its shaders are made.
     var shaders: Bool
 
+    /// Only what the size changes is translated: the rest comes from the translation for another size.
+    var small = false
+
+    var title: String { small && !shaders ? "This start takes a minute longer" : "The first start takes a while" }
+    /// Below Play, before it is pressed; nil when the button itself says it.
+    var summary: String? {
+        if translate, !small { return nil }
+        return shaders ? "The first time, it takes 10 minutes or more until the game appears." : "This picture size is new. The next start takes about a minute longer, once."
+    }
+    var translateText: String {
+        small ? "About a minute, because only a small part changes with the size. No window yet."
+            : "About 40 minutes, once for each version of the game. No window yet; you can go on using the Mac."
+    }
+
+    enum Translation {
+        /// All of it, or only what the size changes in the translation that is there.
+        case whole, size
+    }
+
+    /// `reuses`: the build's script starts from the translation for another size.
+    static func translation(switches: [String: String], rays: Bool, root: URL, reuses: Bool) -> Translation? {
+        if isTranslated(switches: switches, rays: rays, root: root) { return nil }
+        return reuses && finished(in: root).isEmpty == false ? .size : .whole
+    }
+
+    /// The folders of finished translations.
+    /// shortcut: any copy of the title counts; two different copies on one Mac would need the hash of the executable.
+    private static func finished(in root: URL) -> [URL] {
+        let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        // A folder named after a checkout is from an older launcher; the script starts from it, but translates again.
+        return folders.filter {
+            $0.lastPathComponent.firstMatch(of: /^[0-9a-f]{12}-[0-9a-f]{8}$/) != nil
+                && FileManager.default.fileExists(atPath: $0.appendingPathComponent(".inputs").path)
+        }
+    }
+
     /// Whether run-native.sh has a finished translation for these switches: it writes the baked
     /// settings into `.settings` (native-binary.sh, lift_settings).
-    /// shortcut: any copy of the title counts; two different copies on one Mac would need the hash of the executable.
     static func isTranslated(switches: [String: String], rays: Bool, root: URL) -> Bool {
         let output = switches["BAREMETAL_OUTPUT"] ?? (rays ? "1920x1080" : "1280x720")
         let scale = Float(switches["BAREMETAL_RENDER_SCALE"] ?? (rays ? "0.6667" : ""))
         let upscaler = switches["BAREMETAL_UPSCALER"] ?? "6"
-        let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-        return folders.contains { folder in
-            // A folder named after a checkout is from an older launcher; the script starts from it, but translates again.
-            guard folder.lastPathComponent.firstMatch(of: /^[0-9a-f]{12}-[0-9a-f]{8}$/) != nil,
-                  FileManager.default.fileExists(atPath: folder.appendingPathComponent(".inputs").path),
-                  let text = try? String(contentsOf: folder.appendingPathComponent(".settings"), encoding: .utf8) else { return false }
+        return finished(in: root).contains { folder in
+            guard let text = try? String(contentsOf: folder.appendingPathComponent(".settings"), encoding: .utf8) else { return false }
             let baked = Dictionary(text.split(separator: "\n").map { line -> (String, String) in
                 let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
                 return (String(parts[0]), parts.count > 1 ? String(parts[1]) : "")
@@ -37,19 +68,25 @@ struct RunProgress {
         static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
         var title: String {
             switch self {
-            case .translate: "Translating the game's code"
-            case .shaders: "Making shaders before the game starts"
-            case .title: "The game starts"
-            case .world: "In the world"
+            case .translate: "Preparing the game"
+            case .shaders: "Preparing the graphics"
+            case .title: "The game is starting"
+            case .world: "You are in the game"
             }
         }
     }
 
     var stage = Stage.translate
+    /// How much of the preparation is done, 0 to 1; nil when it is not known.
+    var fraction: Double?
     /// What the current step says about itself.
     var detail = ""
-    /// The folder of a first translation: its files tell how far it is.
-    var firstTranslation: URL?
+    /// The folder of the translation under way: its files tell how far it is.
+    var translation: URL?
+    /// How many parts it compiles and since when, as soon as lift-all.sh says so.
+    var compiling: (parts: Int, since: Date)?
+    /// What the player is told about its length.
+    var translationLength = ""
     var frame = 0
     /// Pictures the title makes.
     var realFPS: Double?
@@ -63,32 +100,58 @@ struct RunProgress {
 
     mutating func scriptLine(_ line: String) {
         if let folder = line.firstMatch(of: /^Lifting the title for the arm64 host into (.+)$/) {
-            firstTranslation = URL(fileURLWithPath: String(folder.1), isDirectory: true)
-            detail = "About 40 minutes, once for each size. You can use the Mac meanwhile."
-        } else if line.hasPrefix("Updating the lifted title") || line.hasPrefix("Starting from this checkout's earlier lift") {
-            detail = "Only what changed is translated again."
+            translation = URL(fileURLWithPath: String(folder.1), isDirectory: true)
+            translationLength = "About 40 minutes in all. You can use the Mac meanwhile."
+            detail = translationLength
+        } else if let folder = line.firstMatch(of: /^Updating the lifted title in (.+)$/) {
+            translation = URL(fileURLWithPath: String(folder.1), isDirectory: true)
+            detail = "Only what changed is prepared again."
+        } else if let parts = line.firstMatch(of: /^\d\d:\d\d:\d\d compile (\d+) of (\d+) units/), let new = Int(parts.1), let all = Int(parts.2), new > 0 {
+            compiling = (new, Date())
+            // A new compiler, or a translation that was stopped, can leave much more to do than a new size.
+            translationLength = new * 10 > all ? "Up to 40 minutes in all. You can use the Mac meanwhile." : "About a minute in all."
+            detail = "0 of \(new) parts done. \(translationLength)"
         } else if line.hasPrefix("Log: ") {
             stage = .shaders
+            fraction = nil
             detail = "This can take 10 minutes or more the first time."
-            firstTranslation = nil
+            translation = nil
         }
     }
 
     mutating func logLine(_ line: String) {
         if line.contains("shaders translated before the title") {
             let new = Self.number("translated", in: line) ?? 0
-            detail = "\(Int(new)) shaders translated new. Now they are prepared for the graphics chip."
+            detail = "\(Int(new)) new graphics parts made. Now they are prepared for your Mac."
         } else if line.contains("compute pipelines made before the title") {
             stage = max(stage, .title)
             detail = "A dark window is normal here."
         } else if line.contains("shaders prewarmed"), stage < .world, let pending = Self.number("pending", in: line) {
-            detail = pending > 0 ? "\(Int(pending)) shaders still to prepare. A dark window is normal here." : "A dark window is normal here."
+            detail = pending > 0 ? "\(Int(pending)) graphics parts still to prepare. A dark window is normal here." : "A dark window is normal here."
         } else if line.contains("present interpolation: mode=Scene") {
             generates = true
             shownFPS = Self.number("presented_fps", in: line)
         } else if line.contains("native draws so far") {
             pictures(line)
         }
+    }
+
+    /// One or two friendly sentences from the rows of `inShort`.
+    static func story(_ rows: [(name: String, value: String)], started: Bool, well: Bool) -> String {
+        func row(_ name: String) -> String { rows.first { $0.name.hasPrefix(name) }?.value ?? "" }
+        guard started else { return well ? "You stopped before the game had started." : "The game did not start." }
+        var text = "The game was closed before you were in the world."
+        if let match = row("in the world").firstMatch(of: /^([\d.]+) min.*, (\d+) real/), let minutes = Double(match.1), let frames = Double(match.2), minutes > 0 {
+            let length = minutes < 1.5 ? "about a minute" : "\(Int(minutes.rounded())) minutes"
+            text = "You played for \(length), at about \(Int((frames / minutes / 60).rounded())) fps (frames per second)."
+        }
+        if !well { return text + " Then the game closed by itself." }
+        // Without the rows nothing is known, and nothing is claimed.
+        guard !rows.isEmpty else { return "The game is over." }
+        if let match = row("stood still").firstMatch(of: /^(\d+)/), let times = Int(match.1), times > 0 {
+            text += times == 1 ? " It stood still once for longer than a second." : " It stood still \(times) times for longer than a second."
+        } else if row("GPU errors") == "none" { text += " There was no trouble." }
+        return text
     }
 
     /// "native draws so far frame=N recorded=N" comes every 64 real pictures.
@@ -102,7 +165,7 @@ struct RunProgress {
             // The world draws 1,000 things or more in a picture: run-summary.sh counts it from there too.
             if stage < .world, draws - last.draws >= 1000 * (frame - last.frame) {
                 stage = .world
-                detail = "In the first minutes the game may freeze for a while: more shaders are made."
+                detail = "In the first minutes the game may freeze for a while: more graphics are prepared."
             }
             let current = Double(frame - last.frame) / (time - last.time)
             realFPS = current
@@ -111,6 +174,12 @@ struct RunProgress {
         }
         last = (time, frame, draws)
         if !generates { shownFPS = realFPS }
+    }
+
+    /// Seconds until the preparation is done, at the speed so far. Not told for the first moments, when it would be a guess.
+    static func left(fraction: Double?, since: Date?, now: Date = Date()) -> Double? {
+        guard let fraction, let since, fraction >= 0.03, fraction < 1 else { return nil }
+        return now.timeIntervalSince(since) * (1 - fraction) / fraction
     }
 
     static func number(_ key: String, in line: String) -> Double? {
@@ -125,11 +194,14 @@ struct RunProgress {
         return hours * 3600 + minutes * 60 + seconds
     }
 
-    /// Compiled and all parts of a first translation.
-    static func translated(in folder: URL) -> (done: Int, all: Int) {
+    /// Compiled parts (since `since`, when given) and all parts of a translation.
+    static func translated(in folder: URL, since: Date? = nil) -> (done: Int, all: Int) {
         var done = 0, all = 0
-        for case let file as URL in FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil) ?? .init() {
-            if file.pathExtension == "o" { done += 1 }
+        for case let file as URL in FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.contentModificationDateKey]) ?? .init() {
+            if file.pathExtension == "o" {
+                let made = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                if made >= since ?? .distantPast { done += 1 }
+            }
             if file.pathExtension == "c" { all += 1 }
         }
         return (done, all)

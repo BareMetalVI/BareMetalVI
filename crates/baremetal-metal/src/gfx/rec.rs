@@ -1005,6 +1005,21 @@ pub(super) fn recorded(cb: &CommandBuffer) -> bool {
     object.class() == Recorder::class()
 }
 
+/// Metal's own command buffer for `cb`: the one a recording is made into, else `cb`. For its
+/// status; nothing may be encoded into it here.
+pub(super) fn real(cb: &CommandBuffer) -> Retained<CommandBuffer> {
+    recorder_of(cb).map_or_else(|| cb.retain(), |this| this.ivars().cb.clone())
+}
+
+/// Runs `call` on Metal's own command buffer, with no encoder open: now, or when `cb` is
+/// replayed. For what encodes into a command buffer by itself (MetalFX).
+pub(super) fn on_real(cb: &CommandBuffer, call: impl FnOnce(&CommandBuffer) + 'static) {
+    match recorder_of(cb) {
+        Some(this) => this.push(move |p| call(p.cb)),
+        None => call(cb),
+    }
+}
+
 fn recorder_of(cb: &CommandBuffer) -> Option<&Recorder> {
     // SAFETY: `recorded` says that `cb` is a `Recorder`.
     recorded(cb).then(|| unsafe { &*std::ptr::from_ref(cb).cast::<Recorder>() })
@@ -1153,11 +1168,19 @@ mod tests {
         let real = queue.commandBuffer().unwrap();
         let cb = record(real.clone(), mode);
         assert!(recorded(&cb) && !recorded(&real));
-        for (range, value) in [(NSRange::new(0, 64), 0x11), (NSRange::new(16, 16), 0x22)] {
+        let fill = |cb: &CommandBuffer, buf: &Buf, range, value| {
             let e = cb.blitCommandEncoder().unwrap();
-            e.fillBuffer_range_value(&buf, range, value);
+            e.fillBuffer_range_value(buf, range, value);
             e.endEncoding();
-        }
+        };
+        fill(&cb, &buf, NSRange::new(0, 64), 0x11);
+        // What encodes by itself is called in its place, on Metal's own command buffer.
+        let (own, held) = (super::real(&cb), buf.clone());
+        on_real(&cb, move |now| {
+            assert!(std::ptr::eq(now, &*own));
+            fill(now, &held, NSRange::new(8, 24), 0x33)
+        });
+        fill(&cb, &buf, NSRange::new(16, 16), 0x22);
         assert_eq!(
             real.status(),
             MTLCommandBufferStatus::NotEnqueued,
@@ -1170,8 +1193,13 @@ mod tests {
         // SAFETY: 64 shared bytes the GPU is done with.
         let bytes = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), 64) };
         assert_eq!(
-            (&bytes[..16], &bytes[16..32], &bytes[32..]),
-            (&[0x11; 16][..], &[0x22; 16][..], &[0x11; 32][..])
+            (&bytes[..8], &bytes[8..16], &bytes[16..32], &bytes[32..]),
+            (
+                &[0x11; 8][..],
+                &[0x33; 8][..],
+                &[0x22; 16][..],
+                &[0x11; 32][..]
+            )
         );
     }
 

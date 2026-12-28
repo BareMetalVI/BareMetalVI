@@ -45,7 +45,7 @@ final class ChoicesTests: XCTestCase {
     }
 
     func testWhatAMacOrBuildCannotDoIsLeftOut() {
-        XCTAssertEqual(launch(.quality, Self.m3, changed: [.console: "series-x", .sharpness: "2560x1440@0.6667"]).prefix(3),
+        XCTAssertEqual(launch(.quality, Self.m3, changed: [.console: "series-x", .sharpness: "2560x1440@0.75"]).prefix(3),
                        ["--hardware-rays", "--console", "series-s"])
         XCTAssertFalse(launch(.quality, Self.m5Pro, hasHardwareRays: false).contains("--hardware-rays"))
         XCTAssertFalse(launch(.quality, Mac(chip: "Apple M3", gpuCores: 8, memoryGB: 8)).contains("--hardware-rays"))
@@ -86,10 +86,126 @@ final class ChoicesTests: XCTestCase {
         XCTAssertNil(model.build(for: .beta))
     }
 
+    func testMoreGeneratedFramesNeedABuildThatKnowsThem() {
+        let beta: Set = ["BAREMETAL_PRESENT_INTERPOLATION", "BAREMETAL_PRESENT_LOWER_EDGE", "BAREMETAL_UPSCALE_TO_OUTPUT", "BAREMETAL_OUTPUT", "BAREMETAL_RENDER_SCALE"]
+        func sent(_ switches: Set<String>, _ frames: String) -> [String?] {
+            let context = ChoiceContext(mac: Self.m5Pro, knownSwitches: switches)
+            let plan = Choices.launch(Choices.resolve([.rays: "on", .console: "series-x", .frames: frames], context), context)
+            return [plan.switches["BAREMETAL_PRESENT_INTERPOLATION"], plan.switches["BAREMETAL_PRESENT_INTERPOLATION_FACTOR"]]
+        }
+        let next = beta.union(["BAREMETAL_PRESENT_INTERPOLATION_FACTOR"])
+        XCTAssertEqual(["off", "on", "3x", "4x"].map { sent(next, $0) }, [[nil, nil], ["scene", nil], ["scene", "3"], ["scene", "4"]])
+        // A build that does not know the factor, or whose list could not be read, gets neither.
+        XCTAssertEqual(sent(beta, "on"), ["scene", nil])
+        XCTAssertEqual(sent(beta, "3x"), [nil, nil])
+        XCTAssertEqual(sent([], "4x"), [nil, nil])
+    }
+
+    func testLargeSizes() {
+        let x = ["--hardware-rays", "--console", "series-x"]
+        XCTAssertEqual(launch(.quality, Self.m5Pro, changed: [.sharpness: "2560x1440@0.75"]), x + ["OUTPUT=2560x1440", "RENDER_SCALE=0.75"])
+        XCTAssertEqual(launch(.quality, Self.m5Pro, changed: [.sharpness: "3840x2160@0.5"]), x + ["OUTPUT=3840x2160", "RENDER_SCALE=0.5"])
+        for size in ["2560x1440@0.75", "3840x2160@0.5"] {
+            let option = Choices.table.first { $0.id == .sharpness }!.option(size)
+            XCTAssertEqual(option.id, size)
+            XCTAssertNotNil(Choices.blocked(option, ChoiceContext(mac: Self.m3)))
+            XCTAssertNil(Choices.blocked(option, ChoiceContext(mac: Self.m4Pro)))
+        }
+    }
+
+    func testTheMacBookSizeNeedsSeriesXAndAVersionThatKnowsIt() {
+        func sent(_ mac: Mac, console: String, knows: Bool) -> [String?] {
+            let context = ChoiceContext(mac: mac, knowsMacBookSize: knows)
+            let plan = Choices.launch(Choices.resolve([.rays: "on", .console: console, .sharpness: "3456x2160@0.5"], context), context)
+            return [plan.switches["BAREMETAL_OUTPUT"], plan.switches["BAREMETAL_RENDER_SCALE"]]
+        }
+        let size = ["3456x2160", "0.5"]
+        XCTAssertEqual(sent(Self.m5Pro, console: "series-x", knows: true), size)
+        XCTAssertNotEqual(sent(Self.m5Pro, console: "series-x", knows: false), size)
+        XCTAssertNotEqual(sent(Self.m5Pro, console: "series-s", knows: true), size)
+        XCTAssertNotEqual(sent(Self.m3, console: "series-x", knows: true), size)
+    }
+
     func testNoChoiceSetsAMemoryValue() {
-        let allowed: Set = ["BAREMETAL_OUTPUT", "BAREMETAL_RENDER_SCALE", "BAREMETAL_PRESENT_INTERPOLATION", "BAREMETAL_DISPLAY_SYNC",
-                            "BAREMETAL_MUTE", "BAREMETAL_STATS_HUD", "BAREMETAL_METAL_RT", "BAREMETAL_BVH_BUILDER"]
+        let allowed: Set = ["BAREMETAL_OUTPUT", "BAREMETAL_RENDER_SCALE", "BAREMETAL_PRESENT_INTERPOLATION", "BAREMETAL_PRESENT_INTERPOLATION_FACTOR", "BAREMETAL_DISPLAY_SYNC",
+                            "BAREMETAL_MUTE", "BAREMETAL_STATS_HUD", "BAREMETAL_METAL_RT", "BAREMETAL_BVH_BUILDER", "BAREMETAL_BUTTON_HINTS", "BAREMETAL_FSR4"]
         XCTAssertEqual(Set(Choices.table.flatMap(\.options).flatMap(\.switches.keys)), allowed)
+    }
+
+    func testButtonHintsAreSentOnlyToAVersionThatKnowsThem() {
+        var context = ChoiceContext(mac: Self.m5Pro, knownSwitches: ["BAREMETAL_MUTE"])
+        XCTAssertNil(Choices.launch(Choices.resolve([:], context), context).switches["BAREMETAL_BUTTON_HINTS"])
+        context.knownSwitches.insert("BAREMETAL_BUTTON_HINTS")
+        XCTAssertEqual(Choices.launch(Choices.resolve([:], context), context).switches["BAREMETAL_BUTTON_HINTS"], "auto")
+        XCTAssertEqual(Choices.launch(Choices.resolve([.buttons: "xbox"], context), context).switches["BAREMETAL_BUTTON_HINTS"], "xbox")
+    }
+
+    func testFsr4IsLeftToTheProgramOrTurnedOff() {
+        var context = ChoiceContext(mac: Self.m5Pro, knownSwitches: ["BAREMETAL_MUTE"])
+        func sent(_ pick: String?) -> String? {
+            Choices.launch(Choices.resolve(pick.map { [.fsr4: $0] } ?? [:], context), context).switches["BAREMETAL_FSR4"]
+        }
+        XCTAssertNil(sent("off"), "a version that does not know it")
+        context.knownSwitches.insert("BAREMETAL_FSR4")
+        XCTAssertEqual([sent(nil), sent("auto"), sent("off")], [nil, nil, "0"])
+    }
+
+    func testFsr4FollowsTheProgramsRules() {
+        func state(_ switches: [String: String] = [:], rays: Bool = true, chip: String = "Apple M4 Pro", memory: Int = 24, installed: String? = "5.3",
+                   gaveUp: Bool = false, macOS: Int = 26) -> Fsr4.State {
+            Fsr4.state(arguments: rays ? ["--hardware-rays"] : [], switches: switches,
+                       mac: Mac(chip: chip, gpuCores: nil, memoryGB: memory), installed: installed, gaveUp: gaveUp, macOS: macOS)
+        }
+        XCTAssertEqual(state(), .on)
+        XCTAssertEqual(state(["BAREMETAL_METAL_RT": "0", "BAREMETAL_RENDER_SCALE": "0.5"]), .on)
+        XCTAssertEqual(state(installed: nil), .missing)
+        for other in ["5.4", ""] { XCTAssertEqual(state(installed: other), .otherVersion) }
+        XCTAssertEqual(state(gaveUp: true), .gaveUp)
+        // Where it cannot run the reason stands alone, and nothing is offered.
+        XCTAssertEqual(state(memory: 23, installed: nil), .off("Off by itself on Macs under 24 GB"))
+        XCTAssertEqual(state(installed: nil, macOS: 15), .off("Needs macOS 26 or newer"))
+        for chip in ["Apple M1", "Apple M2 Max"] { XCTAssertEqual(state(rays: false, chip: chip, installed: nil), .off("Needs an M3 or newer")) }
+        for lacking in [state(rays: false, memory: 16, installed: nil), state(["BAREMETAL_UPSCALER": "7"], installed: nil)] {
+            XCTAssertTrue(lacking.line.hasPrefix("Needs ray tracing"))
+            XCTAssertFalse(lacking.canRun || lacking.offersApp)
+        }
+        XCTAssertTrue(state(["BAREMETAL_RENDER_SCALE": "1"]).line.hasPrefix("Off by itself at the scale"))
+        XCTAssertEqual(state(["BAREMETAL_FSR4": "0"]), .off("Off"))
+        XCTAssertEqual(state(["BAREMETAL_FSR4": "/else"], memory: 16, installed: nil), .off("Uses the folder set under Advanced"))
+        XCTAssertEqual([.missing, .otherVersion, .gaveUp, .on].map(\Fsr4.State.offersApp), [true, true, false, false])
+        XCTAssertEqual([.missing, .otherVersion, .gaveUp, .on].map(\Fsr4.State.canRun), [true, true, true, true])
+        XCTAssertTrue(Fsr4.State.otherVersion.line.contains("probably updated"))
+    }
+
+    func testLooksForFsr4WhereTheProgramDoes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fsr4 \(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let places = ["system", "home"].map { root.appendingPathComponent($0) }
+        func install(_ version: String, _ place: URL) throws {
+            let contents = place.appendingPathComponent("FSR4Mac.app/Contents")
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": version], format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+        }
+        XCTAssertNil(Fsr4.installed(in: places))
+        try install("5.3", places[1])
+        XCTAssertEqual(Fsr4.installed(in: places), "5.3")
+        // The first one counts, whatever its version.
+        try install("5.4", places[0])
+        XCTAssertEqual(Fsr4.installed(in: places), "5.4")
+
+        XCTAssertFalse(Fsr4.gaveUp(cache: root))
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("fsr4"), withIntermediateDirectories: true)
+        for (note, gaveUp) in [(".", false), ("..", true)] {
+            try Data(note.utf8).write(to: root.appendingPathComponent("fsr4/unfinished"))
+            XCTAssertEqual(Fsr4.gaveUp(cache: root), gaveUp)
+        }
+    }
+
+    func testAnM4MaxStartsWithRays() {
+        let mac = Mac(chip: "Apple M4 Max", gpuCores: 40, memoryGB: 64)
+        XCTAssertEqual(Preset.recommended(for: mac).preset, .quality)
+        XCTAssertTrue(Choices.hasRays(ChoiceContext(mac: mac)))
     }
 
     func testEachChoiceIsOneLine() {
@@ -143,6 +259,8 @@ final class ChoicesTests: XCTestCase {
             """#)
         XCTAssertEqual(own.switchValues, ["BAREMETAL_FAST_HASH": "0"])
         XCTAssertEqual(own.userPresets, [SwitchSet(id: "A", name: "Mine", switches: ["BAREMETAL_LOG": "1"])])
+        // The 1440p of 0.2.1 becomes the tried one, not the first size.
+        XCTAssertEqual(try load(#"{"preset":"custom","picks":{"sharpness":"2560x1440@0.6667"}}"#).picks[.sharpness], "2560x1440@0.75")
         // What this launcher saves comes back.
         var data = SettingsData()
         data.preset = .custom
@@ -165,11 +283,11 @@ final class ProgressTests: XCTestCase {
     func testStagesAndTheTwoFrameRates() {
         var progress = RunProgress()
         progress.scriptLine("Lifting the title for the arm64 host into /tmp/lift/a b")
-        XCTAssertEqual(progress.firstTranslation?.path, "/tmp/lift/a b")
+        XCTAssertEqual(progress.translation?.path, "/tmp/lift/a b")
         progress.scriptLine("Log: runs/x/baremetal.log")
         XCTAssertEqual(progress.stage, .shaders)
         progress.logLine("2026-12-26T10:04:20.909500Z  INFO baremetal::warm: shaders translated before the title containers=19106 cached=19106 cached_refused=0 translated=12 refused=0 damaged=0 secs=1")
-        XCTAssertTrue(progress.detail.hasPrefix("12 shaders"))
+        XCTAssertTrue(progress.detail.hasPrefix("12 new"))
         progress.logLine("2026-12-26T10:04:22.602407Z  INFO baremetal::warm: compute pipelines made before the title; starting it shaders=1557 made=1540")
         XCTAssertEqual(progress.stage, .title)
         func draws(_ time: String, _ frame: Int, _ recorded: Int) -> String {
@@ -187,6 +305,28 @@ final class ProgressTests: XCTestCase {
         XCTAssertEqual(progress.shownFPS, 46.4)
     }
 
+    func testANewSizeTellsHowMuchItCompiles() {
+        var progress = RunProgress()
+        progress.scriptLine("Starting from the lift with other settings in /tmp/lift/x")
+        progress.scriptLine("Updating the lifted title in /tmp/lift/a b")
+        XCTAssertEqual(progress.translation?.path, "/tmp/lift/a b")
+        progress.scriptLine("21:04:11 compile 3 of 332 units with 12 jobs")
+        XCTAssertEqual(progress.compiling?.parts, 3)
+        XCTAssertEqual(progress.detail, "0 of 3 parts done. About a minute in all.")
+        progress.scriptLine("21:04:11 compile 332 of 332 units with 12 jobs")
+        XCTAssertTrue(progress.detail.contains("40 minutes"))
+    }
+
+    func testOnlyNewPartsCountForANewSize() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in ["a.c", "b.c", "a.o", "b.o"] { try Data().write(to: folder.appendingPathComponent(name)) }
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: folder.appendingPathComponent("a.o").path)
+        XCTAssertEqual(RunProgress.translated(in: folder).done, 2)
+        XCTAssertEqual(RunProgress.translated(in: folder, since: Date(timeIntervalSinceNow: -50)).done, 1)
+    }
+
     func testInShortStopsAtItsEnd() {
         let rows = RunProgress.inShort("== log\n\n-- in short (times in minutes count from the start)\n  Mac:             Apple M5 Pro, 48 GB\n  picture time:    median 41.2 ms, x: y\n\n-- startup\n  other: 1\n")
         XCTAssertEqual(rows.map(\.name), ["Mac", "frame time"])
@@ -201,9 +341,15 @@ final class ProgressTests: XCTestCase {
         try "BAREMETAL_OUTPUT=1920x1080\nBAREMETAL_RENDER_SCALE=0.666700006\nBAREMETAL_UPSCALER=6\nBAREMETAL_NO_HANG_WATCHDOG=1\n"
             .write(to: lift.appendingPathComponent(".settings"), atomically: true, encoding: .utf8)
         XCTAssertFalse(LongStart.isTranslated(switches: [:], rays: true, root: root)) // not finished
+        XCTAssertEqual(LongStart.translation(switches: [:], rays: true, root: root, reuses: true), .whole)
         try Data().write(to: lift.appendingPathComponent(".inputs"))
         XCTAssertTrue(LongStart.isTranslated(switches: [:], rays: true, root: root))
         XCTAssertFalse(LongStart.isTranslated(switches: [:], rays: false, root: root))
+        // Another size: short with a script that starts from this one, everything with an older script.
+        let fourK = ["BAREMETAL_OUTPUT": "3840x2160", "BAREMETAL_RENDER_SCALE": "0.5"]
+        XCTAssertNil(LongStart.translation(switches: [:], rays: true, root: root, reuses: true))
+        XCTAssertEqual(LongStart.translation(switches: fourK, rays: true, root: root, reuses: true), .size)
+        XCTAssertEqual(LongStart.translation(switches: fourK, rays: true, root: root, reuses: false), .whole)
         XCTAssertTrue(LongStart.isTranslated(switches: ["BAREMETAL_OUTPUT": "1920x1080", "BAREMETAL_RENDER_SCALE": "0.6667"], rays: false, root: root))
         XCTAssertFalse(LongStart.isTranslated(switches: ["BAREMETAL_OUTPUT": "1920x1080", "BAREMETAL_RENDER_SCALE": "0.58334"], rays: true, root: root))
     }

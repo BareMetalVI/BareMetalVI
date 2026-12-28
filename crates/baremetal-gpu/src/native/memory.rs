@@ -581,6 +581,30 @@ impl PoolTable {
         Some(use_mapping(pool, (pool.base + m.offset + (addr - at)) as *const u8, mapped_at))
     }
 
+    /// [`Self::with_linear_mapping`] for a range that may lie over pages scattered in the pools:
+    /// runs with every piece in title order, as `(pointer in the pool's mapping, length)`, and the
+    /// newest mapping version. `None` over a gap.
+    pub(super) fn with_pieces<T>(
+        &self, addr: u64, len: u64, use_pieces: impl FnOnce(&[(*const u8, usize)], u64) -> T,
+    ) -> Option<T> {
+        let (mut at, len) = (usize::try_from(addr).ok()?, usize::try_from(len).ok()?);
+        let end = at.checked_add(len)?;
+        let g = self.read();
+        let (mut pieces, mut version) = (Vec::new(), 0);
+        while at < end {
+            let (&start, m) = g.maps.range(..=at).next_back()?;
+            let to = end.min(start + m.len);
+            if to <= at {
+                return None;
+            }
+            let pool = g.pools.get(&m.pool).filter(|p| p.base != 0)?;
+            pieces.push(((pool.base + m.offset + (at - start)) as *const u8, to - at));
+            version = version.max(m.mapped_at);
+            at = to;
+        }
+        Some(use_pieces(&pieces, version))
+    }
+
     /// The mappings over `[start, end)`, cut to it, in title order: `(title address, length,
     /// pool id, the address of those bytes in the pool's own mapping)`. Mappings of pools the
     /// table does not know are left out, as are empty ones.
@@ -1836,6 +1860,24 @@ mod tests {
         }
         assert_eq!(t.stretch(0x14_0000, 0x4_0000), None);
         assert_eq!(t.stretch(0x15_0000, 0x4_0000), Some(0x15_0000..0x16_0000));
+    }
+
+    #[test]
+    fn pieces_come_in_title_order_and_not_over_a_gap() {
+        let table = PoolTable::default();
+        let pool = PoolInfo { id: 1, base: 0x8000, len: 0x4000, memory_entry: None };
+        table.pool_created(&pool);
+        table.mapped(0x10000, 0x1000, &pool, 0x2000);
+        table.mapped(0x11000, 0x1000, &pool, 0);
+        table.mapped(0x13000, 0x1000, &pool, 0x1000);
+        let pieces = |at, len| table.with_pieces(at, len, |p, _| p.iter().map(|&(a, n)| (a as usize, n)).collect::<Vec<_>>());
+        assert_eq!(pieces(0x10800, 0x1000), Some(vec![(0xA800, 0x800), (0x8000, 0x800)]));
+        assert_eq!(pieces(0x11000, 0x2001), None);
+        assert_eq!(pieces(0x13000, 0x1001), None);
+        let version = || table.with_pieces(0x10000, 0x2000, |_, version| version);
+        let before = version();
+        table.mapped(0x10000, 0x1000, &pool, 0x3000);
+        assert!(before.is_some() && version() != before);
     }
 
     #[test]

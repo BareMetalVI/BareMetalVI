@@ -21,6 +21,8 @@ pub mod present_pair;
 #[cfg(target_os = "macos")]
 pub mod frame_time;
 #[cfg(target_os = "macos")]
+pub mod fsr4;
+#[cfg(target_os = "macos")]
 pub mod gfx;
 #[cfg(target_os = "macos")]
 pub mod guest_reject;
