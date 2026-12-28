@@ -789,6 +789,11 @@ metrics! {
     TextureAtUseGone => ("texture_at_use_gone", Count),
     TextureAtUseRaced => ("texture_at_use_raced", Count),
     TextureAtUseMissed => ("texture_at_use_missed", Count),
+    // `BAREMETAL_TEXTURE_AT_REST`: textures left out from now on, those an entry shows again, and of these those it showed only
+    // while the submission's work was encoded, which read the copy as it was (0 if the switch works).
+    TextureRested => ("texture_rested", Count),
+    TextureWoken => ("texture_woken", Count),
+    TextureWokenLate => ("texture_woken_late", Count),
     LoadedBatches => ("loaded_batches", Count),
     LoadedBatched => ("loaded_batched", Count),
     LoadedBatchChecked => ("loaded_batch_checked", Count),
@@ -1387,6 +1392,7 @@ impl Metric {
                     | Self::TextureAtUseTime
                     | Self::TextureAtUseTogether | Self::TextureAtUseShared | Self::TextureAtUseGone
                     | Self::TextureAtUseRaced | Self::TextureAtUseMissed
+                    | Self::TextureRested | Self::TextureWoken | Self::TextureWokenLate
                     | Self::LoadedBatches | Self::LoadedBatched | Self::LoadedBatchChecked | Self::LoadedBatchDiff
                     | Self::LoadedBatchTime | Self::LoadedSingleTime | Self::LoadedMirrorTime
                     | Self::GrownRemakeTime | Self::GrownMirrorTime

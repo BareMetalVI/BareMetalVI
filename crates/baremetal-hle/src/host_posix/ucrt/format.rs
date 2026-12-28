@@ -7,9 +7,11 @@
 //!
 //! Handled: flags `-+ #0`, `*` and numeric width and precision, `hh h l ll
 //! w I I32 I64 z t j L`, and `c C s S d i u o x X e E f F g G a A p n %`.
-//! `%s` and `%c` take the function's own width (`%hs`, `%ls`, `%S`, `%C`
-//! take the other); option `LEGACY_WIDE_SPECIFIERS` makes a wide function's
-//! plain `%s`/`%c` narrow (the ISO reading). A format the CRT would reject
+//! In a narrow function plain `%s` and `%c` are narrow and `%S`, `%C` wide.
+//! In a wide function option `LEGACY_WIDE_SPECIFIERS`, which Microsoft's
+//! startup code sets unless a program asks for the ISO reading, makes plain
+//! `%s`/`%c` wide and `%S`/`%C` narrow; without it they read as in a narrow
+//! function. `%hs` and `%ls` name the width. A format the CRT would reject
 //! as an invalid parameter gives `None`.
 
 use super::convert::{parse_double, utf8_to_utf16, utf16_to_utf8};
@@ -367,12 +369,7 @@ pub(super) fn printf(
     options: u64,
     args: &mut dyn Args,
 ) -> Option<Vec<u32>> {
-    // In a wide function the plain `%s`/`%c` are wide unless the ISO option is set.
-    let plain_is_wide = if wide {
-        options & PRINTF_LEGACY_WIDE_SPECIFIERS == 0
-    } else {
-        false
-    };
+    let plain_is_wide = wide && options & PRINTF_LEGACY_WIDE_SPECIFIERS != 0;
     let mut out = Vec::with_capacity(fmt.len() + 16);
     let mut i = 0;
     while i < fmt.len() {
@@ -630,11 +627,7 @@ pub(super) fn scanf(
     args: &mut dyn Args,
 ) -> i32 {
     let secure = options & SCANF_SECURECRT != 0;
-    let plain_is_wide = if wide {
-        options & SCANF_LEGACY_WIDE_SPECIFIERS == 0
-    } else {
-        false
-    };
+    let plain_is_wide = wide && options & SCANF_LEGACY_WIDE_SPECIFIERS != 0;
     let (mut stored, mut consumed, mut i) = (0i32, 0usize, 0usize);
     // A failed conversion: -1 if the input ended before any field was stored.
     macro_rules! done {
@@ -1139,21 +1132,42 @@ mod tests {
             0x263A,
             5,
         ];
-        let out = printf(&f, true, 0, &mut SliceArgs(&args, 0)).unwrap();
+        let legacy = PRINTF_LEGACY_WIDE_SPECIFIERS;
+        let out = printf(&f, true, legacy, &mut SliceArgs(&args, 0)).unwrap();
         let text = String::from_utf16(&out.iter().map(|&u| u as u16).collect::<Vec<_>>()).unwrap();
         assert_eq!(text, "wörld|naïve|naïve|wörld|\u{263A}|5");
         // ISO: the plain %s is narrow.
         let f: Vec<u32> = "%s %S".encode_utf16().map(u32::from).collect();
         let args = [narrow.as_ptr() as u64, wide.as_ptr() as u64];
-        let out = printf(
-            &f,
-            true,
-            PRINTF_LEGACY_WIDE_SPECIFIERS,
-            &mut SliceArgs(&args, 0),
-        )
-        .unwrap();
+        let out = printf(&f, true, 0, &mut SliceArgs(&args, 0)).unwrap();
         let text = String::from_utf16(&out.iter().map(|&u| u as u16).collect::<Vec<_>>()).unwrap();
         assert_eq!(text, "naïve wörld");
+    }
+
+    #[test]
+    fn a_wide_function_keeps_a_whole_wide_path() {
+        // A search pattern built from a drive's root: read as narrow it came out as `Z*`.
+        let units = |s: &str| s.encode_utf16().map(u32::from).collect::<Vec<_>>();
+        let root: Vec<u16> = "Z:\\\0".encode_utf16().collect();
+        let args = [root.as_ptr() as u64];
+        let legacy = PRINTF_LEGACY_WIDE_SPECIFIERS;
+        let out = printf(&units("%s*"), true, legacy, &mut SliceArgs(&args, 0)).unwrap();
+        assert_eq!(out, units("Z:\\*"));
+    }
+
+    #[test]
+    fn wide_scanf_takes_the_width_the_option_names() {
+        let read = |options, out: *mut u8| {
+            let units = |s: &str| s.encode_utf16().map(u32::from).collect::<Vec<_>>();
+            let mut input = UnitInput { units: units("ab"), pos: 0 };
+            scanf(&units("%s"), true, options, &mut input, &mut SliceArgs(&[out as u64], 0))
+        };
+        let mut wide = [0u16; 4];
+        assert_eq!(read(SCANF_LEGACY_WIDE_SPECIFIERS, wide.as_mut_ptr().cast()), 1);
+        assert_eq!(wide, [u16::from(b'a'), u16::from(b'b'), 0, 0]);
+        let mut narrow = [0u8; 8];
+        assert_eq!(read(0, narrow.as_mut_ptr()), 1);
+        assert_eq!(&narrow[..3], b"ab\0");
     }
 
     #[test]

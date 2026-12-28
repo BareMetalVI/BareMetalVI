@@ -1010,10 +1010,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.host.second_forms.borrow_mut().insert(Rc::as_ptr(first) as usize, second);
             }
         }
-        for pair in made.windows(2).filter(|pair| super::split_taps::is_work(&pair[0].0)) {
+        // By name: a first start makes the slowest first, and other programs come in between.
+        for (work, _) in made.iter().filter(|m| super::split_taps::is_work(&m.0)) {
             let of = |name: &str| made.iter().find(|m| m.0 == name).and_then(|m| self.libraries.compute.get(&compute_key(&m.0, &m.1)));
-            let name = super::split_taps::whole(&pair[0].0);
-            if let (Some(Pipe::Compute(first)), Some(Pipe::Compute(work)), Some(Pipe::Compute(read))) = (of(name), of(&pair[0].0), of(&pair[1].0)) {
+            let name = super::split_taps::whole(work);
+            if let (Some(Pipe::Compute(first)), Some(Pipe::Compute(work)), Some(Pipe::Compute(read))) = (of(name), of(work), of(&super::split_taps::read(name))) {
                 self.host.pair_split(name, first, work, read);
                 tracing::info!("{name} runs in two passes (BAREMETAL_SPLIT_TAPS)");
             }

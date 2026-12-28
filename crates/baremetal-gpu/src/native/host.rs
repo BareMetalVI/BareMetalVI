@@ -3665,6 +3665,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.unordered.borrow().contains(&key) || self.heaps.borrow().iter().any(|h| h.shows_texture(key))
     }
 
+    /// The textures that an entry shows since the last call and none did before ([`NativeHeap::take_fresh`]).
+    pub(crate) fn take_fresh(&self) -> Vec<usize> { self.heaps.borrow().iter().flat_map(|h| h.take_fresh()).collect() }
+
+    /// No entry shows texture `key` ([`Self::texture_in_use`]): [`Self::take_fresh`] is to tell when one does.
+    pub(crate) fn shown_by_none(&self, key: usize) { self.heaps.borrow().iter().for_each(|h| h.shown_by_none(key)); }
+
     /// For `BAREMETAL_TRACE_STALE`: how many heap entries show a texture, and of those the ones
     /// written for another version of their key than the one registered now (the key was
     /// forgotten, or its texture made again, and nothing wrote the entry since: it still shows

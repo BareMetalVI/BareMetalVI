@@ -99,10 +99,6 @@ const NOT_SWITCHES: &[(&str, &str)] = &[
         "a switch of later versions: the launcher offers it to a version that lists it",
     ),
     (
-        "BAREMETAL_PRESENT_INTERPOLATION_FACTOR",
-        "a switch of later versions: the launcher offers it to a version that lists it",
-    ),
-    (
         "BAREMETAL_KEYMAP",
         "a switch of later versions: the launcher shows the keys of a version that has it",
     ),

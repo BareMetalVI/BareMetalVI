@@ -85,6 +85,7 @@ pub(super) enum Switch {
     PresentAside,
     GrownResident,
     LoadedResident,
+    TextureAtRest,
     TextureAtUseFast,
     TextureAtUseShared,
     VertexStride,
@@ -116,7 +117,7 @@ pub(super) enum Switch {
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 98] = [
+    const ALL: [(Self, switches::Switch); 99] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -189,6 +190,7 @@ impl Switch {
         (Self::PresentAside, switches::PRESENT_BESIDE),
         (Self::GrownResident, switches::GROWN_RESIDENT),
         (Self::LoadedResident, switches::LOADED_RESIDENT),
+        (Self::TextureAtRest, switches::TEXTURE_AT_REST),
         (Self::TextureAtUseFast, switches::TEXTURE_AT_USE_FAST),
         (Self::TextureAtUseShared, switches::TEXTURE_AT_USE_FAST),
         (Self::TextureAtUseRest, switches::TEXTURE_AT_USE_FAST),

@@ -732,6 +732,8 @@ pub struct Shown {
     gone: baremetal_core::fast_hash::HashMap<usize, Vec<usize>>,
     /// How many lists `entries` may have before those that no entry shows any more go.
     trim_at: usize,
+    /// The textures that got a list since [`NativeHeap::take_fresh`].
+    fresh: Vec<usize>,
 }
 
 impl Shown {
@@ -741,6 +743,7 @@ impl Shown {
     #[inline]
     pub(super) fn show(&mut self, index: usize, key: usize) {
         if self.of.insert(index, key) != Some(key) {
+            if !self.entries.contains_key(&key) { self.fresh.push(key); }
             list_entry(&mut self.entries, |i| self.of.get(i), key, index);
             if self.entries.len() > self.trim_at { self.trim(); }
         }
@@ -762,7 +765,7 @@ impl Shown {
 #[cfg(test)]
 #[test]
 fn lists_of_textures_no_entry_shows_any_more_go() {
-    let mut shown = Shown { of: Packed::new(4, false), entries: Default::default(), gone: Default::default(), trim_at: Shown::LISTS };
+    let mut shown = Shown { of: Packed::new(4, false), entries: Default::default(), gone: Default::default(), trim_at: Shown::LISTS, fresh: Vec::new() };
     shown.show(0, 7);
     for key in 100..100 + 10 * Shown::LISTS {
         shown.show(1, key);
@@ -776,7 +779,7 @@ pub struct Images(std::cell::RefCell<Shown>);
 
 impl Images {
     pub fn new(count: usize, dense: bool) -> Self {
-        Self(std::cell::RefCell::new(Shown { of: Packed::new(count, dense), entries: Default::default(), gone: Default::default(), trim_at: Shown::LISTS }))
+        Self(std::cell::RefCell::new(Shown { of: Packed::new(count, dense), entries: Default::default(), gone: Default::default(), trim_at: Shown::LISTS, fresh: Vec::new() }))
     }
 
     pub(super) fn borrow(&self, _: NotLight) -> std::cell::Ref<'_, Shown> { self.0.borrow() }
@@ -937,6 +940,16 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         let Shown { of, entries, .. } = &*self.images.0.borrow();
         entries.get(&resource).is_some_and(|e| e.iter().any(|i| of.get(i) == Some(&resource))) || self.light.borrow().shows(resource)
     }
+
+    /// The textures that an entry shows and none did before, some of them more than once and some that others did.
+    pub(super) fn take_fresh(&self) -> Vec<usize> {
+        let mut fresh = std::mem::take(&mut self.images.0.borrow_mut().fresh);
+        fresh.append(&mut self.light.borrow_mut().take_fresh());
+        fresh
+    }
+
+    /// No entry shows title texture `resource`: the next that does makes it one of [`Self::take_fresh`].
+    pub(super) fn shown_by_none(&self, resource: usize) { self.images.0.borrow_mut().entries.remove(&resource); }
 
     /// The entries that show title texture `resource`, which they stop showing.
     pub(super) fn take_entries(&self, resource: usize, _: NotLight) -> Vec<usize> {

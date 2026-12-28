@@ -1330,7 +1330,9 @@ fn compute_hazards_resolve_the_translated_root_uav_from_prepared_user_data() {
         ],
     ]
     .concat();
-    let shader = translate_root_view(&store, ResourceType::Uav);
+    // Pair views are what a program gets where title memory is not mapped for the shaders.
+    let options = baremetal_shader::emit::Options { zero_copy_memory: false, ..shaders::options() };
+    let shader = translate_root_view_with(&store, ResourceType::Uav, options);
     let mut access = Binding::of(&shader).heap_access;
     assert!(!access.unbounded && !shader.memory);
     let [StageHeapElem::RootPair { dword, writes: true }] = access.bounded.as_slice() else {
@@ -1364,6 +1366,89 @@ fn a_scalar_buffer_load_straddling_title_pages_apart_in_the_pool_reads_each_dwor
     ]
     .concat();
     check_straddling_load(&translate_root_view(&load, ResourceType::Srv), true);
+}
+
+/// A compute program whose only memory accesses go through root views (an SRV it loads from, a UAV
+/// it stores to) reads and writes across title pages apart in the pool.
+#[test]
+fn a_compute_program_of_root_views_alone_follows_title_pages_apart_in_the_pool() {
+    const COPY: &[u32] = &[
+        0x7E0C_0280, // v_mov_b32 v6, 0
+        0xBE88_0304, // s_mov_b32 s8, s4
+        0xBE89_0305, // s_mov_b32 s9, s5
+        0xBE8A_03C1, // s_mov_b32 s10, -1
+        0xBE8B_03FF, 0x0001_4FAC, // s_mov_b32 s11, 0x14fac
+        0xBE8C_0306, // s_mov_b32 s12, s6
+        0xBE8D_0307, // s_mov_b32 s13, s7
+        0xBE8E_03C1, // s_mov_b32 s14, -1
+        0xBE8F_03FF, 0x0001_4FAC, // s_mov_b32 s15, 0x14fac
+        0xE038_1000, 0x8002_0206, // buffer_load_dwordx4 v[2:5], v6, s[8:11], 0 offen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE078_1000, 0x8003_0206, // buffer_store_dwordx4 v[2:5], v6, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let constants = RootParam {
+        root: RootType::Constants,
+        table_offset_dwords: 0,
+        sgprs: 4,
+        base_register: 0,
+        user_data: 0,
+        slot: 0,
+    };
+    let view = |slot, user_data| RootParam { root: RootType::Descriptor, sgprs: 2, user_data, slot, ..constants };
+    let used = |kind, slot, user_data| UsedResource {
+        kind,
+        root: RootType::Descriptor,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 2,
+        user_data,
+        slot,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![constants, view(1, 4), view(2, 6)],
+        used: vec![used(ResourceType::Srv, 1, 4), used(ResourceType::Uav, 2, 6)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [64, 1, 1] }),
+        code: COPY.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let cs = try_translate_native(&native, shaders::options()).expect("emit");
+    let copy = |from: u64, to: u64, fill: &dyn Fn(&Fixture), check: &dyn Fn(&Fixture)| {
+        let Some(mut t) = title() else { return };
+        let f = Fixture::new(&t);
+        split_pages(&t, &f);
+        fill(&f);
+        let Pipe::Compute(pso) = t.compute_pipe(&cs, "root views") else {
+            panic!("not made: {:?}", t.shaders)
+        };
+        let mut l = NativeList::default();
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_constants(0, &[0; 4]);
+        l.set_compute_root_view(1, from);
+        l.set_compute_root_view(2, to);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+        check(&f);
+    };
+    let [a, b, c, d] = FOUR.map(f32::to_bits);
+    copy(
+        STRADDLE,
+        VA_A,
+        &|f| {
+            f.put(0x4_FFF8, &FOUR[..2]);
+            f.put(0x8_0000, &FOUR[2..]);
+        },
+        &|f| assert_eq!(f.get(0x2_0000, 4), [a, b, c, d], "loaded"),
+    );
+    copy(VA_A, STRADDLE, &|f| f.put(0x2_0000, &FOUR), &|f| {
+        assert_eq!(f.get(0x4_FFF8, 2), [a, b], "stored on the first page");
+        assert_eq!(f.get(0x8_0000, 2), [c, d], "stored on the second page");
+        assert_eq!(f.get(0x5_0000, 2), [CANARY; 2], "written past the first page in the pool");
+    });
 }
 
 /// `tbuffer_load_format_xyzw` (32_32_32_32_FLOAT) through a root view, straddling two title

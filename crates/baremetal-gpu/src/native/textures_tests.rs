@@ -361,6 +361,13 @@ fn water_readback_selects_the_four_windows_texture_kinds() {
     info.format = 28;
     assert!(!BackMode::Water.includes(&info));
     assert!(BackMode::All.includes(&info));
+    // The photo, however the GPU writes it.
+    (info.width, info.height) = (960, 536);
+    for flags in [0, RENDER_TARGET, UNORDERED_ACCESS] {
+        info.flags = flags;
+        assert!(BackMode::Water.includes(&info));
+        assert!(!BackMode::Off.includes(&info));
+    }
 }
 
 #[test]

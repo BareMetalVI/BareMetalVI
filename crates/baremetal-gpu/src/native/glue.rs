@@ -2245,7 +2245,6 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
                 }
             }
         }
-        t.log_old_copies(lists);
         // Resolve list-local render targets and clears first so newly created targets are
         // realized before `gpu_written` marks them GPU-owned.
         let segments = {
@@ -2271,6 +2270,8 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         if unlocked && super::textures::load_before_write() {
             t.load_before_gpu_writes();
         }
+        t.load_woken();
+        t.log_old_copies(lists);
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
         let _ = t.ensure_queue(queue as usize);
@@ -2279,6 +2280,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         } else {
             t.submit(queue as usize, segments);
         }
+        t.woken_late();
         t.count_late(asked);
         t.log_dispatches();
         t.finish_submission_names(named);
