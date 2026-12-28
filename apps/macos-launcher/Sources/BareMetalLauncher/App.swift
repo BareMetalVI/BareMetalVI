@@ -561,6 +561,14 @@ struct RootView: View {
         .sheet(isPresented: $model.showingFailure) {
             if let failure = model.startFailure { StartFailureSheet(failure: failure) { model.showingFailure = false }.environment(model) }
         }
+        .alert("BareMetalVI can’t start yet", isPresented: Binding(
+            get: { model.runner.previousSessionPID != nil },
+            set: { if !$0 { model.runner.previousSessionPID = nil } }
+        ), presenting: model.runner.previousSessionPID) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { pid in
+            Text("A previous BareMetalVI session (PID \(pid)) is still present and may be holding GPU memory. Quit it normally, wait a few seconds, then try again. If it stays in this state, restart your Mac.")
+        }
         .alert("Prepare now?", isPresented: Binding(get: { !model.warnings.isEmpty }, set: { if !$0 { model.warnings = [] } })) {
             Button("Not Now", role: .cancel) {}
             Button("Prepare Anyway") { Task { await model.prepare() } }

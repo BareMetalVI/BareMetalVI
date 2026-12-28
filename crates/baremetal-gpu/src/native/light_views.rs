@@ -40,6 +40,8 @@ pub(in crate::native) struct LightViews {
     /// The latest view of each of the title's view numbers.
     latest: Vec<u32>,
     images: CacheMap<usize, Vec<u32>>,
+    /// The textures of views that got their first entry, for [`NativeHeap::take_fresh`].
+    fresh: Vec<usize>,
 }
 
 pub(super) struct LightView {
@@ -65,6 +67,8 @@ impl LightViews {
         self.bits.resize(count.div_ceil(64), 0);
         self.of.resize(count, 0);
     }
+
+    pub(in crate::native) fn take_fresh(&mut self) -> Vec<usize> { std::mem::take(&mut self.fresh) }
 
     /// Which of the 64 entries from `64 * word` on are light.
     #[inline]
@@ -93,6 +97,7 @@ impl LightViews {
         self.of[index] = id;
         let view = self.views[id as usize].as_mut().expect("a view in use");
         view.count += 1;
+        if view.count == 1 { self.fresh.extend(view.image); }
         view.entries.push(index as u32);
         if view.entries.len() > 64 + 2 * view.count {
             // Each once: its bit is away while the rest are looked at.

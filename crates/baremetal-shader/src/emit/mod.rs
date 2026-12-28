@@ -3813,9 +3813,9 @@ mod tests {
     }
 
     /// Pull-model barycentrics (`SPI_PS_INPUT_ADDR` bit 3: `<I/W, J/W, 1/W>`) and `POS_W_FLOAT`
-    /// (bit 11: `1/W`) emit valid DXIL containers: reading `<I/W, J/W, 1/W>` without an existing
-    /// `SV_Position` declares both `SV_Position` and `SV_Barycentrics`, while reading only `1/W`
-    /// (pull-model index 2 or `POS_W_FLOAT`) declares no `SV_Barycentrics` (#557).
+    /// (bit 11: `W`) emit valid DXIL containers: reading `<I/W, J/W, 1/W>` without an existing
+    /// `SV_Position` declares both `SV_Position` and `SV_Barycentrics`, while reading only
+    /// pull-model index 2 or `POS_W_FLOAT` declares no `SV_Barycentrics` (#557).
     #[test]
     fn pull_model_barycentrics_and_pos_w_emit_with_or_without_sv_position() {
         let osg1 = rows(&[("SV_Target", 16, false)], false);
@@ -3858,9 +3858,8 @@ mod tests {
         assert!(has(&out_rcp, b"SV_Position") && !has(&out_rcp, b"SV_Barycentrics"));
 
         let pos_w = [
-            0x7E02_5500, // v_rcp_f32 v1, v0
-            0xF800_180F,
-            0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+            0xF800_180Fu32,
+            0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
             0xBF81_0000,
         ];
         let out_pos_w = emit_pixel(&pos_w, vec![], 1 << 11, &narrow_pos, &osg1).unwrap();

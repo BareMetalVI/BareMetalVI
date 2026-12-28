@@ -2091,6 +2091,70 @@ fn a_texture_compute_writes_is_copied_back_into_title_memory() {
     }
 }
 
+/// A photo is cleared or drawn, not written by a dispatch: once the work's fence value shows, title
+/// memory holds it, also when other work went to the GPU between its recording and its submission.
+/// The title's pages lie out of order in the pool.
+#[test]
+fn a_photo_the_gpu_draws_is_copied_back_into_title_memory() {
+    if super::host().is_none() {
+        return;
+    }
+    use crate::native::textures::BackMode;
+    const RENDER_TARGET: u32 = 1;
+    let mut t = Title::new(baremetal_metal::metal::Metal::new().unwrap(), Default::default());
+    let mem = Alias::new((4 << 20).max(page_size())).unwrap();
+    let pool_info = PoolInfo { id: 9133, base: mem.primary as usize, len: mem.len, memory_entry: None };
+    t.host.memory().pool_created(&pool_info);
+    const MIB: usize = 1 << 20;
+    let at = mem.alias as usize;
+    t.host.memory().mapped(at, MIB, &pool_info, MIB);
+    t.host.memory().mapped(at + MIB, MIB, &pool_info, 0);
+    t.host.memory().mapped(at + 2 * MIB, mem.len - 2 * MIB, &pool_info, 2 * MIB);
+    let pool = Pool { mem, release: Some((t.host.memory(), pool_info.clone())) };
+    t.back.set_mode(&t.host, BackMode::Water);
+    let res = crate::resource::test_texture_at(pool.va(0), (960, 536), 1, 28, Swizzle::LINEAR.0, RENDER_TARGET);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![0u8; info.size]);
+    t.texture_created(key, info.clone());
+    let target = t.texture_of(key).expect("a host texture");
+    let (queue, fence) = (1, 11);
+    t.ensure_queue(queue).unwrap();
+    let mut value = 0;
+    let mut run = |t: &mut Title<_>, list| {
+        value += 1;
+        t.submit(queue, vec![(list, vec![])]);
+        t.signal_queue(queue, fence, 0, value);
+        let start = std::time::Instant::now();
+        while !t.try_wait(fence, 0, value) {
+            assert!(start.elapsed().as_secs() < 10, "the work did not complete");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    for (color, want) in [([1.0, 0.0, 1.0, 1.0], [255u8, 0, 255, 255]), ([0.0, 1.0, 0.0, 1.0], [0, 255, 0, 255])] {
+        let mut list = NativeList::default();
+        list.clear_render_target(&target, color);
+        t.gpu_written(key);
+        run(&mut t, NativeList::default());
+        run(&mut t, list);
+        let mut out = vec![0u8; info.size];
+        assert!(crate::native::safe_read(pool.va(0) as *const u8, &mut out));
+        let (first, rest) = out.split_at_mut(MIB);
+        let second = rest.len().min(MIB);
+        // The rest of the photo's second MiB is not its own; what is, came from the pool's first.
+        let mut whole = vec![0u8; MIB];
+        assert!(crate::native::safe_read(pool.va(MIB) as *const u8, &mut whole));
+        rest[..second].copy_from_slice(&first[..second]);
+        first.copy_from_slice(&whole);
+        let mut linear = vec![0u8; 960 * 536 * 4];
+        let pitch = linear.len();
+        info.layout.detile(&out, 0, 0, &mut linear, 960 * 4, pitch).unwrap();
+        assert!(linear.chunks_exact(4).all(|p| p == want), "the photo is not in title memory");
+    }
+    t.host.forget_resource(key);
+    t.texture_released(key);
+}
+
 /// With copy-back off (the default), what a compute dispatch writes stays in the host texture:
 /// title memory keeps its bytes.
 #[test]

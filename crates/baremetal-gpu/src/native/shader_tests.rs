@@ -283,6 +283,28 @@ fn the_second_form_of_a_program_is_found_by_its_first() {
     assert!(!pairs.contains_key(&(Rc::as_ptr(&a) as usize)) && pairs.len() == 2);
 }
 
+/// A first start makes the slowest programs first, so another one may come between the two that take the upscaler's
+/// place. The one behind the pass over the texels was that other one then, and the world stayed black.
+#[test]
+fn the_split_upscaler_is_paired_by_name() {
+    let Some(mut t) = title() else { return };
+    let whole = "compute 22f4971293b8fdcc";
+    let made = [
+        (format!("{whole} texels"), "tests/fixtures/tex_fill.dxil"),
+        ("compute a".to_owned(), "tests/affine.dxil"),
+        (crate::native::split_taps::read(whole), "tests/fixtures/heap_rw.dxil"),
+        (whole.to_owned(), "tests/affine.dxil"),
+    ];
+    let made = made.map(|(name, dxil)| (name, host_shader(HwStage::Cs, read(dxil))));
+    let [_, _, split, first] = [0, 1, 2, 3].map(|i| match t.compute_pipe(&made[i].1, &made[i].0) {
+        Pipe::Compute(pso) => pso,
+        _ => panic!("{:?}", t.shaders),
+    });
+    t.pair_second_forms(&made);
+    let splits = t.host.splits.borrow();
+    assert!(Rc::ptr_eq(&splits[&(Rc::as_ptr(&first) as usize)].read, &split));
+}
+
 /// `BAREMETAL_AB_SCHEDULE` with `RAY_QUERIES`: the title's own walk of a ray program is found by its
 /// form with ray queries, and is no second form that may take its place at any time.
 #[test]

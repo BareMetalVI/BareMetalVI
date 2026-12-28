@@ -3,6 +3,17 @@ import XCTest
 @testable import BareMetalLauncher
 
 final class StartFailureTests: XCTestCase {
+    func testGameProcessDetectionIncludesAnExitingProcess() {
+        let otherProcesses = """
+            17 1 /Applications/BareMetalVI Launcher.app/Contents/MacOS/BareMetalLauncher
+            23 1 /tmp/baremetal-helper
+            31 17 /tmp/target/release/baremetal
+        """
+        XCTAssertNil(GameRunner.gamePID(in: otherProcesses, launcher: 17), "the launcher's own shader cache warm-up")
+        XCTAssertEqual(GameRunner.gamePID(in: otherProcesses + "\n  42     1 (baremetal)", launcher: 17), 42)
+        XCTAssertEqual(GameRunner.gamePID(in: otherProcesses + "\n  51    40 /Volumes/Test SSD/baremetal.app/Contents/MacOS/baremetal", launcher: 17), 51)
+    }
+
     /// Like a tester's output: hundreds of warnings of our own code around the one line that matters.
     private static let rust = """
         warning: unused variable: `connection`
@@ -85,10 +96,16 @@ final class StartFailureTests: XCTestCase {
         setenv("CFFIXED_USER_HOME", checkout.path, 1)
         defer { if let home { setenv("CFFIXED_USER_HOME", home, 1) } else { unsetenv("CFFIXED_USER_HOME") } }
         try XCTSkipUnless(Shell.supportDirectory.path.contains(checkout.lastPathComponent))
-        let runner = GameRunner()
         let build = BuildInfo(path: checkout, commit: "abc", subject: "", sourceSupportsArm64: true, managed: false)
-        runner.launch(.init(build: build, gameFolder: checkout, arguments: [], switches: [:], presetName: "", protectGameFolder: false),
-                      store: SettingsStore(persisting: false))
+        let launch = GameRunner.Launch(build: build, gameFolder: checkout, arguments: [], switches: [:], presetName: "", protectGameFolder: false)
+        let store = SettingsStore(persisting: false)
+        let blockedRunner = GameRunner(gameProcess: { 42 })
+        blockedRunner.launch(launch, store: store)
+        XCTAssertEqual(blockedRunner.previousSessionPID, 42)
+        XCTAssertEqual(blockedRunner.state, .idle)
+
+        let runner = GameRunner(gameProcess: { nil })
+        runner.launch(launch, store: store)
         for _ in 0..<100 where runner.isActive { try await Task.sleep(for: .milliseconds(100)) }
         XCTAssertEqual(runner.state, .finished(1))
         XCTAssertEqual(runner.failure?.cause, "T" + line.dropFirst())
