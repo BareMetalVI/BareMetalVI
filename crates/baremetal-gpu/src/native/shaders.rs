@@ -542,7 +542,7 @@ pub fn second_form(container: &[u8], name: &str, first: &HostShader) -> Option<(
         return Some((format!("{name}{same}{SECOND}"), own));
     }
     let bits = second_bits();
-    if bits == 0 {
+    if bits == 0 || super::hand::has(name) {
         return None;
     }
     let named = format!("{name}{SECOND}");
@@ -561,6 +561,9 @@ pub fn second_form(container: &[u8], name: &str, first: &HostShader) -> Option<(
 /// The two programs that take the place of compute program `name` under `BAREMETAL_SPLIT_TAPS`, if it is
 /// one of those (`split_taps.rs`).
 pub fn split_forms(container: &[u8], name: &str, first: &HostShader) -> Vec<(String, HostShader)> {
+    if super::hand::has(name) {
+        return Vec::new();
+    }
     super::split_taps::forms(name, first, |part| translate_cached(container, Options { split_taps: Some(part), ..options() }))
 }
 
@@ -939,7 +942,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Translator output carries no root signature: the argument buffer is laid out by the
         // binding the host fills it by.
         let binding = compute_binding(name, shader, second_bits());
-        let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
+        let layout = binding.layout();
+        let code = super::hand::code(name, &shader.dxil, layout.as_ref());
+        let made = self.host.backend.create_compute_pipeline_within(&code, layout.as_ref(), self.compile_wait);
         match made {
             #[cfg(target_os = "macos")]
             Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
@@ -973,7 +978,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for ToMake(program, how) in open {
             let Some((key, threads, binding)) = how.filter(|(key, ..)| !self.libraries.compute.contains_key(key)) else { continue };
             let (name, shader) = program;
-            match self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), std::time::Duration::ZERO) {
+            let layout = binding.layout();
+            let code = super::hand::code(name, &shader.dxil, layout.as_ref());
+            match self.host.backend.create_compute_pipeline_within(&code, layout.as_ref(), std::time::Duration::ZERO) {
                 Ok(None) => left.push(ToMake(program, Some((key, threads, binding)))),
                 Ok(Some(pso)) => {
                     made += 1;
