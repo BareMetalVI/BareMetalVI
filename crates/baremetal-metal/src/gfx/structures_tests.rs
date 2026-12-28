@@ -1422,7 +1422,8 @@ fn refits_made_ahead_of_the_gpu_hit_the_same() {
     refit::SLOW.store(100_000_000, Relaxed);
     let (bottoms, tops) = (a.refits(), a.counts().top_refits);
     println!("{bottoms}, {tops} of 200 top levels refitted");
-    assert!(bottoms.refits > 150 && tops > 140, "{bottoms} {tops}");
+    let enough = if refits_tops(&a) { tops > 140 } else { tops == 0 };
+    assert!(bottoms.refits > 150 && enough, "{bottoms} {tops}");
 
     // The encode thread was refused an encoder: the command buffer ends well, but built nothing.
     let mut made = ops(&a, 0);
@@ -1432,12 +1433,13 @@ fn refits_made_ahead_of_the_gpu_hit_the_same() {
     let made = a.prepare(&made);
     let p = made.downcast_ref::<Prepared>().unwrap();
     p.lost.store(true, Relaxed);
-    let (built, report) = (p.built[0].clone(), p.report.clone());
+    let (built, report) = (p.built.first().cloned(), p.report.clone());
+    assert_eq!(built.is_some(), refits_tops(&a));
     a.send(made, &[]);
     end(&a.shoot(None, &grid()).0);
     a.hear();
     assert_eq!(report.get().map(|words| words.len()), Some(0));
-    assert!(!built.load(Relaxed));
+    assert!(built.is_none_or(|b| !b.load(Relaxed)));
 }
 
 #[test]
@@ -1585,6 +1587,54 @@ fn numbered(hit: &Hit) -> Hit {
     }
 }
 
+/// Whether top levels are refitted here at all ([`Structures::hardware`]).
+fn refits_tops(b: &Bench) -> bool {
+    b.metal.structures().unwrap().borrow().hardware
+}
+
+/// The title has five top levels in a call, refitted from the second frame on where rays are traced
+/// in hardware. In software (an M1 Max, macOS 27.3) Apple's encoder crashes in the third such refit
+/// it is given. Everywhere each level is hit as one built in full.
+#[test]
+fn several_top_levels_of_a_call_are_refitted() {
+    const TOPS: u64 = 5;
+    refit::BEGUN.store(false, Relaxed);
+    refit::OFF_UNTIL.store(0, Relaxed);
+    refit::hold_refits(false, false, false, false, false);
+    let (Some(a), Some(b)) = (Bench::of(1 << 20, 4), Bench::new()) else {
+        return crate::msc::skip_or_fail("no GPU builds structures here");
+    };
+    let at = |n: u64| TOP + 0x100 * n;
+    for frame in 0..3 {
+        let [met, full] = [&a, &b].map(|b| {
+            let corners = [[0.0f32; 3], [0.9, 0.0, 0.0], [0.0, 0.9, 0.0]];
+            let vb = b.put(0, &corners);
+            let mut ops = vec![bottom(BOTTOM, 0, vec![geometry([0, 6], 0, 3, 0, vb, 12, 0)])];
+            ops.extend((0..TOPS).map(|n| {
+                let place = |i: u32| {
+                    // No ray of the grid comes nearer to an edge than 0.0035.
+                    let x = i as f32 + 0.015 + 0.010 * (frame * TOPS + n) as f32;
+                    instance([x, n as f32, 1.0], i + 1, 0xFF, 0, BOTTOM)
+                };
+                top(at(n), (0..8).map(place).collect())
+            }));
+            b.submit(&ops);
+            b.hear();
+            [0, 1, 2, 3, 4].map(|n| b.trace(Some(at(n)), &grid()))
+        });
+        for (n, (met, full)) in met.iter().zip(&full).enumerate() {
+            assert!(full.iter().any(|h| h.distance > 0.0), "frame {frame}, level {n}: hits");
+            for (i, (a, b)) in met.iter().map(numbered).zip(full).enumerate() {
+                let near = Hit { distance: b.distance, ..a };
+                let same = near == *b && (a.distance - b.distance).abs() < 1e-4;
+                assert!(same, "frame {frame}, level {n}, ray {i}: {a:?} {b:?}");
+            }
+        }
+        let refits = if refits_tops(&a) { frame * TOPS } else { 0 };
+        assert_eq!(a.counts().top_refits, refits, "frame {frame}");
+    }
+}
+
 /// `BAREMETAL_METAL_RT_TOP_REFIT`: while instances keep their seats a top level is refitted, over
 /// bottom levels built again under it, and rays hit what they hit in one built for the same
 /// instances: after all moved a little, after a few went, came or were given another place, bottom
@@ -1635,7 +1685,7 @@ fn a_top_level_refitted_for_its_new_instances_hits_what_a_full_build_does() {
         });
         assert_eq!(
             a.counts().top_refits - before,
-            u64::from(refit),
+            u64::from(refit && refits_tops(&a)),
             "{what}: a refit or not"
         );
         // By their places 846 rays meet one in the step with the fewest.
