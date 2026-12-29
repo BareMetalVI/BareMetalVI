@@ -156,6 +156,8 @@ pub const EXCEPTION_FLT_UNDERFLOW: u32 = 0xC000_0093;
 pub const EXCEPTION_ARRAY_BOUNDS_EXCEEDED: u32 = 0xC000_008C;
 /// `STATUS_UNWIND`, the code of the record `RtlUnwind` makes.
 pub const STATUS_UNWIND: u32 = 0xC000_0027;
+/// Run the consolidation callback before restoring the target frame.
+pub const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
 /// `STATUS_INVALID_UNWIND_TARGET`.
 pub const STATUS_INVALID_UNWIND_TARGET: u32 = 0xC000_0029;
 
