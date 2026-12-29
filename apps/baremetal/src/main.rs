@@ -11,6 +11,8 @@ mod census;
 mod console;
 mod inspect;
 #[cfg(target_os = "macos")]
+mod hidpad;
+#[cfg(target_os = "macos")]
 mod native_arch;
 #[cfg(target_os = "macos")]
 mod native_run;
