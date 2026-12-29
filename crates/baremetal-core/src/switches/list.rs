@@ -782,8 +782,8 @@ super::switches! {
         "FSR 4 runtime in place of the title's upscaler: its folder, or 0 for none; unset takes an installed FSR4Mac";
     FSR4_BOTH: Bool = "off", Metal, Diagnostic, OnlyOne,
         "Makes the title's own upscale beside FSR 4's, so that both keep their history when AB_SCHEDULE turns FSR4", requires FSR4;
-    FSR4_MODEL: String = "full", Metal, Experimental, Value,
-        "Model of the FSR 4 runtime: lite, lite-rg, full or full-rg";
+    FSR4_MODEL: String = "auto", Metal, Experimental, Value,
+        "Model of the FSR 4 runtime: lite, lite-rg, full or full-rg; auto is lite below 24 GB, else full";
     CHECK_EARLY: Enum = "0", Metal, Experimental, Value,
         "1 checks a wave's indirect records beside the wave before, where they are final; verify compares (expires 2027-01-25)";
     COMPILE_AGAIN: Bool = "off", Metal, Experimental, OnlyOne,

@@ -110,7 +110,11 @@ fn a_runtime_that_takes_the_program_down_is_left_alone() {
     assert!(tries.begin().is_err(), "and stays so");
     tries.end();
     tries.begin().unwrap();
-    assert!(roomy(24 << 30) && !roomy(18 << 30));
+    assert!(roomy(16 << 30) && !roomy(8 << 30));
+    assert_eq!(
+        [16, 18, 24].map(|gb| model_for(gb << 30)),
+        ["lite", "lite", "full"]
+    );
     assert!(installed(None).is_none_or(|app| app.starts_with("/Applications")));
     std::fs::create_dir_all(folder.path().join("Applications/FSR4Mac.app")).unwrap();
     assert!(installed(Some(folder.path().into())).is_some());
