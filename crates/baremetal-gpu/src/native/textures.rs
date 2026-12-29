@@ -5425,6 +5425,7 @@ type ReadWatchEntry = (usize, (usize, usize, bool, u64), crate::native::content_
 #[cfg(target_os = "macos")]
 struct AppliedMetaArgs {
     key: usize,
+    parts: subresource::Fresh,
     hash: crate::native::content_hash::Hash,
     r_probe: crate::native::content_hash::Hash,
     unreadable: bool,
@@ -5438,6 +5439,7 @@ struct AppliedMetaArgs {
 struct PendingUpload {
     target: baremetal_metal::gfx::UploadTarget,
     levels: Vec<Level>,
+    parts: subresource::Fresh,
     key: usize,
     serial: u64,
     hash: crate::native::content_hash::Hash,
@@ -5565,6 +5567,8 @@ fn apply_uploaded_metadata(
         record_watch_upload(key, &t.info, t.uploads, args.blank, reason);
     }
     barrier_mapped.remove(&key);
+    // Keep the same part hashes as sync_apply, only once this generation's upload has finished.
+    t.parts = subresource::Record::after(args.parts, args.hash, args.detiled.is_ok());
     t.last = Some(args.hash);
     match args.detiled {
         Ok(()) => {
@@ -5655,6 +5659,7 @@ impl Title<baremetal_metal::metal::Metal> {
                 uploads.push(PendingUpload {
                     target,
                     levels,
+                    parts: r.parts,
                     key,
                     serial: r.serial,
                     hash: r.hash,
@@ -5680,6 +5685,7 @@ impl Title<baremetal_metal::metal::Metal> {
                     &mut read,
                     AppliedMetaArgs {
                         key,
+                        parts: r.parts,
                         hash: r.hash,
                         r_probe: r.probe,
                         unreadable: r.unreadable,
@@ -5736,6 +5742,7 @@ impl Title<baremetal_metal::metal::Metal> {
                 &mut pending.read,
                 AppliedMetaArgs {
                     key: u.key,
+                    parts: u.parts,
                     hash: u.hash,
                     r_probe: u.r_probe,
                     unreadable: u.unreadable,
