@@ -322,8 +322,9 @@ pub fn remember_crash_in(dir: &Path, key: &[u8]) {
     write(dir, &crash_name(key), b"");
 }
 
+/// "of its own": older builds also remembered compiles that another's crash had ended, under a name without it (#1152).
 fn crash_name(k: &[u8]) -> String {
-    format!("crash-{}", &key(&[b"compiler crash", os_build().as_bytes(), k])[..32])
+    format!("crash-{}", &key(&[b"compiler crash of its own", os_build().as_bytes(), k])[..32])
 }
 
 /// The OS build (`kern.osversion`), empty if it cannot be read.
@@ -365,6 +366,18 @@ mod tests {
         remember_crash(b"pipeline a");
         assert!(crashed(b"pipeline a"));
         assert!(!crashed(b"pipeline b"));
+    }
+
+    /// Builds before #1152 also remembered compiles that another's crash had ended. Nothing tells those apart, so none of
+    /// them counts, or what they draw would stay missing until the next macOS.
+    #[test]
+    fn a_crash_an_older_build_remembered_is_tried_again() {
+        let d = tempfile::tempdir().unwrap();
+        let old = format!("crash-{}", &key(&[b"compiler crash", os_build().as_bytes(), b"pipeline"])[..32]);
+        write(d.path(), &old, b"");
+        assert!(!crashed_in(d.path(), b"pipeline"));
+        remember_crash_in(d.path(), b"pipeline");
+        assert!(crashed_in(d.path(), b"pipeline"));
     }
 
     #[test]

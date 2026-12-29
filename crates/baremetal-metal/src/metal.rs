@@ -1363,6 +1363,10 @@ fn crash_key(dxil: &[u8], target: Option<&str>) -> String {
 impl Compiler {
     /// DXIL to a compute pipeline state: converted, loaded, then from the archive or compiled.
     fn compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<ComputeState, String> {
+        crate::archive::settle(|| self.load_compute(dxil, layout))
+    }
+
+    fn load_compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<ComputeState, String> {
         // A pipeline that crashed Metal's compiler on an earlier run would only crash it again.
         let crash_key = crash_key(dxil, self.msc.target_key());
         if crate::disk::crashed(crash_key.as_bytes()) {

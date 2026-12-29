@@ -28,6 +28,7 @@
 //! those of a write that fails otherwise (a full disk), or at an exit with no time left to split
 //! it. A file Metal refuses (another GPU or OS) is deleted.
 
+use crate::blame::{Running, Service, is_compiler_crash};
 use crate::frame_time::{Metric, count};
 use baremetal_platform::thread;
 use objc2::rc::Retained;
@@ -583,11 +584,16 @@ impl Archive {
     /// bound), then writes those added and not yet written once the first of them has waited
     /// `wait`. Parts of archives split before go first. A split goes on for [`SPLIT_FOR`], and what
     /// is left for the next round; with no `wait` (an exit), it goes on for
-    /// `budget`, and what is left is lost. Returns how many pipelines are still queued or in parts.
+    /// `budget`, and what is left is lost. While a pipeline has to be compiled alone, all but an
+    /// exit leaves its work for the next round. Returns how many pipelines are still queued or in parts.
     fn round(&self, budget: Duration, wait: Duration) -> usize {
         // One writer at a time: the temporary name is the process's, and only the writer adds.
         static WRITING: Mutex<()> = Mutex::new(());
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        let held = || !wait.is_zero() && SERVICE.held();
+        if held() {
+            return self.pending.lock().unwrap_or_else(|e| e.into_inner()).len() + self.in_parts();
+        }
         let mut queued = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner())).into_iter();
         let begun = Instant::now();
         let exit = wait.is_zero();
@@ -600,7 +606,8 @@ impl Archive {
         let mut left = 0;
         if queued.len() > 0 {
             let mut took = 0usize;
-            while queued.len() > 0 {
+            while queued.len() > 0 && !held() {
+                let adding = writing(exit);
                 let mut own = self.changing.write().unwrap_or_else(|e| e.into_inner());
                 for (what, add) in queued.by_ref() {
                     let started = Instant::now();
@@ -610,13 +617,13 @@ impl Archive {
                     }
                     took += 1;
                     note(started, what);
-                    if own.added.len() >= self.most || begun.elapsed() >= budget {
+                    if own.added.len() >= self.most || begun.elapsed() >= budget || held() {
                         break;
                     }
                 }
                 let full = own.added.len() >= self.most;
-                drop(own);
-                if full {
+                drop((own, adding));
+                if full && !held() {
                     self.write(Duration::ZERO, until(), exit);
                 }
                 if begun.elapsed() >= budget {
@@ -633,8 +640,14 @@ impl Archive {
                 eprintln!("metal: pipeline archive round: added {took} in {} ms (with the writes of full archives), {left} still queued", begun.elapsed().as_millis());
             }
         }
-        self.write(wait, until(), exit);
-        left + self.parts.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Part::len).sum::<usize>()
+        if !held() {
+            self.write(wait, until(), exit);
+        }
+        left + self.in_parts()
+    }
+
+    fn in_parts(&self) -> usize {
+        self.parts.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Part::len).sum()
     }
 
     /// Begins another archive to add to, if the first pipeline added to this one has waited `wait`
@@ -695,6 +708,7 @@ impl Archive {
                 }
             };
             let (mut again, mut refused) = (again.into_iter(), 0);
+            let adding = writing(exit);
             for add in again.by_ref() {
                 if add(&archive) {
                     added.push(add);
@@ -705,6 +719,7 @@ impl Archive {
                     break;
                 }
             }
+            drop(adding);
             if refused > 0 {
                 eprintln!("metal: {refused} pipelines of a split archive were not added again");
             }
@@ -719,7 +734,7 @@ impl Archive {
             if added.is_empty() {
                 continue;
             }
-            let Err((path, e)) = self.write_file(&archive, added.len()) else { continue };
+            let Err((path, e)) = self.write_file(&archive, added.len(), exit) else { continue };
             let splits = added.len() > 1 && is_compiler_crash(&e);
             if splits {
                 if trace_archive() {
@@ -742,7 +757,7 @@ impl Archive {
 
     /// Writes `archive` to the run's next file (to a temporary name, then renamed), or says which
     /// file and why not.
-    fn write_file(&self, archive: &ProtocolObject<dyn MTLBinaryArchive>, pipelines: usize) -> Result<(), (std::path::PathBuf, String)> {
+    fn write_file(&self, archive: &ProtocolObject<dyn MTLBinaryArchive>, pipelines: usize, exit: bool) -> Result<(), (std::path::PathBuf, String)> {
         let started = Instant::now();
         let number = self.writes.fetch_add(1, Ordering::Relaxed);
         let path = match number {
@@ -757,6 +772,8 @@ impl Archive {
             return Err((path, "XPC_ERROR_CONNECTION_INTERRUPTED, made by a test".into()));
         }
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        // A write can crash the service too.
+        let _writing = writing(exit);
         let scratch = Scratch::lock();
         let written = match archive.serializeToURL_error(&url(&tmp)) {
             Ok(()) => std::fs::rename(&tmp, &path).map_err(|e| e.to_string()),
@@ -903,6 +920,30 @@ thread_local! {
     pub(crate) static COMPILES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// What Metal's compiler service does for the title's pipelines: compiles, and the adds and writes of archives. The few
+/// programs of the host's own are not counted: none of them is remembered.
+static SERVICE: Service = Service::new();
+
+/// How long a pipeline that has to be compiled alone may wait for that and hold others back ([`Service::compile`]): long
+/// enough for a crash of Metal's compiler on macOS 15 (about 30 s) while a first start makes every program and no frame
+/// waits, and less in the title. There a crash takes about a second on macOS 27; past the limit nothing is decided.
+fn alone_limit(patient: bool) -> Duration {
+    if patient { COMPILE_DEADLINE } else { Duration::from_secs(10) }
+}
+
+/// Counts the writer's work ([`Archive::round`] leaves it for later while something has to be alone). It holds a lock
+/// that an exit waits for, so what is begun waits only for a moment, and at an `exit` not at all.
+fn writing(exit: bool) -> Running {
+    SERVICE.begin(if exit { Duration::ZERO } else { SPLIT_FOR })
+}
+
+/// The pipeline that `make` makes, from loading its programs on; again, compiled alone, if a crash of Metal's compiler
+/// ended it beside others ([`crate::blame::settle`]).
+pub(crate) fn settle<T>(make: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    // The pool: nothing that Metal loaded for the first try, and its failure with it, is left at the second.
+    crate::blame::settle(|| objc2::rc::autoreleasepool(|_| make()))
+}
+
 fn compile_with_deadline<P: 'static>(
     what: &str,
     crash_key: &str,
@@ -923,12 +964,17 @@ fn compile_within<P: 'static>(
     kept: Option<Kept>,
     compile: impl FnOnce() -> Result<P, String> + Send + 'static,
 ) -> Result<P, String> {
+    let (compiling, _turn) = SERVICE.compile(alone_limit(PATIENT.load(Ordering::Relaxed)));
+    let key = crash_key.to_owned();
     let job = move || {
         let _compiling = CompileSpan::enter();
-        Sendable(compile())
+        let made = compile();
+        if compiling.ended(&made) {
+            crate::disk::remember_crash(key.as_bytes());
+        }
+        Sendable(made)
     };
     COMPILES.set(COMPILES.get() + 1);
-    let late_key = crash_key.to_owned();
     let started = Instant::now();
     let (late, ended) = std::sync::mpsc::channel();
     let mut made = with_deadline(deadline, job, move |r| {
@@ -936,7 +982,6 @@ fn compile_within<P: 'static>(
             let _ = late.send(r);
             return;
         }
-        remember_crash(&r.0, &late_key);
         if let (Ok(_), Some(kept)) = (&r.0, kept) {
             kept();
         }
@@ -953,16 +998,15 @@ fn compile_within<P: 'static>(
     note(started, what);
     let Some(Sendable(r)) = made else {
         return Err(format!(
-            "Metal's compiler took over {} s (refused for this run; a crash is remembered when it ends)",
+            "Metal's compiler took over {} s (refused for this run)",
             deadline.as_secs()
         ));
     };
-    remember_crash(&r, crash_key);
     r
 }
 
 /// Compiles the render pipeline `d` on a thread of its own, waiting at most `COMPILE_DEADLINE`.
-/// A compile that ends in a compiler crash, in time or after, is remembered under `crash_key`
+/// A compile that crashes the compiler with nothing beside it is remembered under `crash_key`
 /// ([`crate::disk::remember_crash`]), so later runs refuse it at once; one that ends without an
 /// error after the deadline runs `kept`.
 pub(crate) fn compile_render(dev: &Dev, d: &MTLRenderPipelineDescriptor, crash_key: &str, kept: Option<Kept>) -> Result<RenderPso, String> {
@@ -1000,27 +1044,11 @@ pub(crate) fn compile_compute(dev: &Dev, d: &MTLComputePipelineDescriptor, crash
     })
 }
 
-/// Whether `error`, the text of a pipeline that would not compile, is Metal's compiler dying on
-/// the pipeline (its service crashed and the compile was retried, or it reported an internal
-/// error) rather than a shader or a pipeline state the host cannot run. The first kind is the
-/// pipeline's fault and worth remembering and retrying later; the second is the translation's.
-pub fn is_compiler_crash(error: &str) -> bool {
-    error.contains("XPC_ERROR_CONNECTION_INTERRUPTED") || error.contains("Compiler encountered an internal error")
-}
-
 /// Logs slow pipeline work, as `msc` does a slow conversion: the frame's thread waits for it.
 fn note(started: Instant, what: &str) {
     let ms = started.elapsed().as_millis();
     if ms >= 20 {
         eprintln!("metal: {what}: {ms} ms");
-    }
-}
-
-fn remember_crash<T>(r: &Result<T, String>, key: &str) {
-    if let Err(e) = r
-        && is_compiler_crash(e)
-    {
-        crate::disk::remember_crash(key.as_bytes());
     }
 }
 
@@ -1041,11 +1069,13 @@ fn with_deadline<T: Send + 'static>(
         if background {
             thread::background();
         }
-        let r = f();
+        // Nothing of the compile is left when its result comes: Metal remembers a failure with the functions it loaded.
+        let r = objc2::rc::autoreleasepool(|_| f());
         let gave_up = flag.lock().unwrap_or_else(|e| e.into_inner());
         if *gave_up {
             late(r);
         } else {
+            drop(late);
             let _ = tx.send(r);
         }
     });
@@ -1273,6 +1303,62 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(2));
     }
 
+    /// Metal remembers a failure with the functions it loaded: what holds them must be gone before the pipeline is made again.
+    #[test]
+    fn nothing_of_a_compile_is_left_when_its_result_comes() {
+        struct Held(Arc<AtomicBool>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(50));
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let gone = Arc::new(AtomicBool::new(false));
+        let held = Held(gone.clone());
+        assert_eq!(with_deadline(Duration::from_secs(5), || 1, move |_| drop(held)), Some(1));
+        assert!(gone.load(Ordering::Relaxed));
+    }
+
+    /// Adding a pipeline may compile it, so a crash of the service then need not be that of the compile beside it. The writer
+    /// leaves one that is alone to itself, and its work to a later round: an exit waits for the lock that it holds.
+    #[test]
+    fn the_writer_counts_beside_a_compile_and_leaves_one_that_is_alone_to_itself() {
+        let Some(dev) = test_device() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = most(&dev, dir.path(), 8);
+        let queue = |n| queue_all(&a, &dev, &names("beside", n));
+        let crash = || Err::<u8, _>("XPC_ERROR_CONNECTION_INTERRUPTED".to_string());
+        let soon = Duration::from_nanos(1);
+
+        queue(1);
+        let (compiling, _) = SERVICE.compile(COMPILE_DEADLINE);
+        assert_eq!(a.round(Duration::MAX, WRITE_EVERY), 0);
+        assert!(!compiling.ended(&crash()), "a pipeline was added meanwhile");
+
+        queue(3); // one is there already
+        let turn = std::cell::Cell::new(None);
+        let made = crate::blame::settle(|| {
+            let (compiling, alone) = SERVICE.compile(COMPILE_DEADLINE);
+            if alone.is_none() {
+                drop(SERVICE.compile(COMPILE_DEADLINE));
+                assert!(!compiling.ended(&crash()));
+                return crash();
+            }
+            let started = Instant::now();
+            assert_eq!(a.round(Duration::MAX, soon), 2, "both are left");
+            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+            assert!(compiling.ended(&crash()), "it was alone");
+            turn.set(alone);
+            crash()
+        });
+        assert!(made.is_err());
+        // An exit does not wait: what is not written then is lost.
+        assert_eq!(a.save_within(Duration::MAX), 0);
+        drop(turn);
+        drop(a);
+        assert_eq!(kept_of(&dev, dir.path(), &names("beside", 3)).0, 3);
+    }
+
     #[test]
     fn a_background_threads_compile_stays_in_the_background() {
         let asked = || with_deadline(Duration::from_secs(5), thread::current_qos_class, |_| ()).unwrap();
@@ -1386,6 +1472,34 @@ mod tests {
         assert_eq!(compiles.len(), 1 + late.len() + 100, "each was compiled once");
         let left: Vec<_> = compiles.iter().filter(|(n, _)| late.contains(n)).map(|(_, thread)| thread).collect();
         assert!(!compiles.iter().any(|(n, thread)| *n >= 100 && left.contains(&thread)), "the pool does not grow");
+    }
+
+    /// The fault (#1152): a program that crashes Metal's compiler ends the compiles beside it with the same error, and each
+    /// of them was refused for good.
+    #[test]
+    fn a_pipeline_that_anothers_crash_ended_is_made_after_all() {
+        fn crash() -> Result<u8, String> {
+            Err("XPC_ERROR_CONNECTION_INTERRUPTED".into())
+        }
+        let make = |good: bool, both_run: Arc<std::sync::Barrier>| {
+            let times = std::cell::Cell::new(0);
+            let made = settle(|| {
+                times.set(times.get() + 1);
+                let (first, both_run) = (times.get() == 1, both_run.clone());
+                compile_within(Duration::from_secs(5), false, "test", "a pipeline", None, move || {
+                    if first {
+                        both_run.wait();
+                    }
+                    if first || !good { crash() } else { Ok(1) }
+                })
+            });
+            (made, times.get())
+        };
+        let both_run = Arc::new(std::sync::Barrier::new(2));
+        let beside = both_run.clone();
+        let good = std::thread::spawn(move || make(true, beside));
+        assert_eq!(make(false, both_run), (crash(), 2), "the one that crashes it stays refused, after one more try");
+        assert_eq!(good.join().unwrap(), (Ok(1), 2), "the other is made");
     }
 
     #[test]
