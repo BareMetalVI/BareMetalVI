@@ -591,6 +591,82 @@ fn a_targetless_draw_ors_into_a_3d_unordered_view() {
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
+/// A vertex shader whose vertices 0-2 are a triangle 0.2 of a tile wide at the middle of tile
+/// (10, 4) of the lighting's 27 by 15 grid: between the four sample positions of a pixel.
+fn within_a_tile() -> Vec<u32> {
+    let x = |tile: f32| (tile / 27.0 * 2.0 - 1.0).to_bits();
+    let y = |tile: f32| (1.0 - tile / 15.0 * 2.0).to_bits();
+    vec![
+        0x7E14_02FF, x(10.4), // v_mov_b32 v10, x of vertex 0
+        0x7E16_02FF, x(10.6), // v_mov_b32 v11, x of vertex 1
+        0x7E18_02FF, x(10.5), // v_mov_b32 v12, x of vertex 2
+        0x7E1A_02FF, y(4.4), // v_mov_b32 v13, y of vertices 0 and 1
+        0x7E1C_02FF, y(4.6), // v_mov_b32 v14, y of vertex 2
+        0x7D84_0081, // v_cmp_eq_u32 vcc, 1, v0
+        0x0204_170A, // v_cndmask_b32 v2, v10, v11, vcc
+        0x7D84_0082, // v_cmp_eq_u32 vcc, 2, v0
+        0x0204_1902, // v_cndmask_b32 v2, v2, v12, vcc
+        0x0206_1D0D, // v_cndmask_b32 v3, v13, v14, vcc
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0x7E0C_02F2, // v_mov_b32 v6, 1.0
+        0xF800_08CF, 0x0604_0302, // exp pos0 v2, v3, v4, v6 done
+        0xBF81_0000, // s_endpgm
+    ]
+}
+
+/// A light volume smaller than the gaps between a pixel's sample positions, drawn with no render
+/// target as the lighting draws its volumes: with `BAREMETAL_LIGHT_SAMPLES=64` the pass runs once
+/// for each four points of an 8 by 8 lattice, one of which the triangle holds, and its pixel
+/// program sets the bit. Metal's own four positions miss it (printed, not asked for: they are
+/// Metal's to choose), where the console's conservative rasterization gives the tile the light.
+#[test]
+fn a_volume_between_the_sample_positions_is_found_with_more_of_them() {
+    let (vs, ps) = (translate(HwStage::Vs, &within_a_tile()), translate(HwStage::Ps, PS_ATOMIC_3D));
+    let Some(mut t) = title() else { return };
+    let heap = Heap::new(&t);
+    let (w, h, d) = (27usize, 15usize, 192usize);
+    let mut desc = TextureDesc::d2(Format::R32Uint, w, h);
+    desc.dim = TexDim::D3;
+    desc.depth_or_layers = d;
+    desc.unordered_access = true;
+    let grid = t.host.texture(&desc).unwrap();
+    let key = 0x4EA9_0002;
+    t.host.register_texture(key, &grid);
+    // DXGI_FORMAT_R32_UINT, D3D12_UAV_DIMENSION_TEXTURE3D, mip 0, first W slice 0, all of them.
+    let uav = [42u32, 8, 0, 0, u32::MAX, 0, 0, 0, 0, 0];
+    let slot = heap._records.as_ptr() as u64 + 64;
+    crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &uav, slot);
+    assert!(t.host.mirror(slot).unwrap());
+    let state = Graphics::guess_base().for_draw(vec![], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "no target") else {
+        panic!("{:?}", t.shaders);
+    };
+    let bits = |points: Option<u32>| {
+        baremetal_metal::gfx::set_light_samples(points);
+        t.host.backend.upload_texture(&grid, 0, 0, &vec![0u8; w * h * d * 4], w * 4, w * h * 4);
+        let mut list = NativeList::default();
+        list.set_render_targets(&[], None);
+        list.set_viewport(Some(Viewport { x: 0.0, y: 0.0, width: 27.0, height: 15.0, min_depth: 0.0, max_depth: 1.0 }));
+        list.set_heaps(Some(&heap.heap), None);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding.clone());
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        super::run(&t.host, &[&list]);
+        baremetal_metal::gfx::set_light_samples(None);
+        let mut out = vec![0u8; w * h * d * 4];
+        t.host.backend.read_texture(&grid, 0, 0, &mut out, w * 4, w * h * 4);
+        let texels = out.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()));
+        texels.enumerate().filter(|&(_, v)| v != 0).collect::<Vec<_>>()
+    };
+    // Texel (1, 1, 5) is the one the pixel program names, whichever pixel runs it.
+    let found = [((5 * h + 1) * w + 1, 16)];
+    println!("Metal's four sample positions: {:?}", bits(Some(4)));
+    println!("16 points a tile: {:?}", bits(Some(16)));
+    assert_eq!(bits(Some(64)), found, "an 8 by 8 lattice has two points inside the triangle");
+    assert_eq!(bits(Some(256)), found);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
 #[test]
 fn a_pixel_shader_reads_the_heap_entry_after_masking_the_address_carry() {
     // Address entry 1 explicitly, then run the same image load and export as PS_HEAP.
