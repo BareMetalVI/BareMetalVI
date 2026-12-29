@@ -99,8 +99,13 @@ pub unsafe fn install(base: usize, size: usize) -> Result<()> {
     }
     BASE.store(base, Release);
     button_hints::choose(hints);
-    let (play, menu) = bound_keys(baremetal_hle::modules::gameinput::mouse_look_on());
+    // The controls file's keys where there is one, else the fixed table's.
+    let (play, menu) = baremetal_hle::modules::gameinput::bound_keys()
+        .unwrap_or_else(|| bound_keys(baremetal_hle::modules::gameinput::mouse_look_on()));
     prompts::use_bound_keys(play, menu);
+    if let Some(spin) = baremetal_hle::modules::gameinput::spin_key() {
+        prompts::use_spin_key(spin);
+    }
     let pick = || match button_hints::look() {
         Look::Keys => Some(Style::KeyCaps),
         Look::PlayStation => Some(Style::PlayStation),
@@ -286,6 +291,21 @@ extern "C" fn bm_button_hints_set(choice: i32) {
         button_hints::choose(hints);
         tracing::info!(?hints, "button hints: chosen in the menu");
     }
+}
+
+/// For the View menu: the controls file's path as UTF-8 into `out` of `len` bytes, and its length; 0 without one.
+#[unsafe(no_mangle)]
+extern "C" fn bm_controls_file(out: *mut u8, len: usize) -> usize {
+    let Some(path) = baremetal_hle::modules::gameinput::controls_file() else {
+        return 0;
+    };
+    let path = path.to_string_lossy();
+    if out.is_null() || path.len() > len {
+        return 0;
+    }
+    // SAFETY: `out` holds `len` bytes, the caller's, and the path is no longer.
+    unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), out, path.len()) };
+    path.len()
 }
 
 #[cfg(test)]

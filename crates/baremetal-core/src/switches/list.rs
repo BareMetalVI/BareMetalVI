@@ -125,6 +125,8 @@ super::switches! {
         "Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off";
     BUTTON_HINTS: Enum = "xbox", Hle, Experimental, Value,
         "#1243: prompts as auto (device used), keyboard, playstation or nintendo; xbox: the title's own (expires 2027-03-01)";
+    CONTROLS_FILE: String = "unset", Hle, Experimental, Value,
+        "#1245: a controls file's path: keys and mouse buttons bound as it says (layout classic or pc); unset: the fixed keys";
     KEYS: List = "unset", Hle, Stable, Value,
         "Scripted input: <seconds>:<key>[:<held>],... holds each key that long (0.2 s) at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,

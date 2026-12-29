@@ -463,6 +463,7 @@ static NSString *projectPage(NSString *path) {
 // The prompts' pictures (`button_hints.rs`).
 int bm_button_hints_get(void);
 void bm_button_hints_set(int choice);
+size_t bm_controls_file(unsigned char *out, size_t length);
 extern int bm_program_locked(void);
 #else
 static int bm_program_locked(void) { return 0; }
@@ -726,6 +727,24 @@ static int pendingSilentMode = -1;
     pendingSilentMode = !current;
 }
 
+// "Edit Controls…": opens the controls file (`BAREMETAL_CONTROLS_FILE`) in the Mac's text editor. The game takes
+// up an edit when the file is saved.
+- (void)editControls:(NSMenuItem *)sender {
+    char path[4096];
+    size_t length = bm_controls_file((unsigned char *)path, sizeof path);
+    if (length == 0) return;
+    NSString *file = [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding];
+    if (file == nil) return;
+    NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
+    NSURL *editor = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.TextEdit"];
+    if (editor != nil) {
+        [NSWorkspace.sharedWorkspace openURLs:@[[NSURL fileURLWithPath:file]] withApplicationAtURL:editor
+                                configuration:configuration completionHandler:nil];
+    } else {
+        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:file]];
+    }
+}
+
 // "Buttons on Screen" (`button_hints.rs`): each item's tag is the choice it makes. The pictures change at once.
 - (void)chooseButtonHints:(NSMenuItem *)sender {
     bm_button_hints_set((int)sender.tag);
@@ -737,6 +756,10 @@ static int pendingSilentMode = -1;
         int chosen = bm_button_hints_get();
         item.state = chosen == (int)item.tag ? NSControlStateValueOn : NSControlStateValueOff;
         return chosen >= 0;
+    }
+    if (item.action == @selector(editControls:)) {
+        char path[4096];
+        return bm_controls_file((unsigned char *)path, sizeof path) != 0;
     }
     return item.action != @selector(toggleSilentMode:) || canChangeSilentMode;
 }
@@ -1492,6 +1515,10 @@ void bm_settings_install_menus(NSMenu *menuBar, NSMenu *appMenu, const char *ver
         hintItem.target = settings;
         hintItem.tag = (NSInteger)choice;
     }
+
+    NSMenuItem *controlsItem = [viewMenu addItemWithTitle:@"Edit Controls…" action:@selector(editControls:)
+                                            keyEquivalent:@""];
+    controlsItem.target = settings;
 }
 #else
 int main(int argc, const char *argv[]) {

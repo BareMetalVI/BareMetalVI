@@ -29,6 +29,157 @@ use baremetal_gpu::clock;
 mod slow;
 #[path = "gameinput_mouse_look.rs"]
 mod mouse_look;
+#[path = "gameinput_bind.rs"]
+mod bind;
+#[path = "gameinput_play.rs"]
+mod play;
+#[path = "gameinput_camera.rs"]
+pub mod camera;
+pub use play::Title as TitleState;
+
+/// What tells the bindings how the title stands (at the wheel, flying, on the map, in a menu), set by the host for
+/// a build it knows. Without it the title is taken to be in play and on foot.
+static TITLE_STATE: std::sync::OnceLock<fn() -> TitleState> = std::sync::OnceLock::new();
+
+/// Sets the title's state reader; the first call holds.
+pub fn title_state_from(read: fn() -> TitleState) {
+    let _ = TITLE_STATE.set(read);
+}
+
+/// The controls file in use (`BAREMETAL_CONTROLS_FILE`), for the host's menu.
+pub fn controls_file() -> Option<std::path::PathBuf> {
+    bind::path()
+}
+
+/// The keys the on-screen prompts show for each pad control, as the controls file binds them, first choice first:
+/// in play, and in menus. `None` without the file. A right stick direction with no key is the mouse's.
+pub fn bound_keys() -> Option<(PromptKeys, PromptKeys)> {
+    bind::path()?;
+    let bindings = bind::load();
+    let mouse = mouse_look_on();
+    Some((prompt_keys(&bindings, false, mouse), prompt_keys(&bindings, true, mouse)))
+}
+
+/// The key of the hotwire's prompt (`spin`), if the controls file binds one.
+pub fn spin_key() -> Option<u8> {
+    bind::path()?;
+    bind::load().keys("spin").first().copied()
+}
+
+pub type PromptKeys = Vec<(baremetal_core::pad::PadControl, Vec<u8>)>;
+
+fn prompt_keys(bindings: &bind::Bindings, menu: bool, mouse: bool) -> PromptKeys {
+    use baremetal_core::pad::PadControl as C;
+    let of = |actions: &[&str]| actions.iter().flat_map(|a| bindings.keys(a)).copied().collect::<Vec<u8>>();
+    let actions: [(C, &[&str]); 20] = [
+        (C::Menu, &["menu", "pause"]),
+        (C::View, &["view", "map"]),
+        (C::A, if menu { &["confirm", "sprint"] } else { &["sprint", "confirm"] }),
+        (C::B, &["cancel", "reload"]),
+        (C::X, &["jump", "melee"]),
+        (C::Y, &["enter_vehicle"]),
+        (C::Up, &["dpad_up"]),
+        (C::Down, &["dpad_down"]),
+        (C::Left, &["dpad_left"]),
+        (C::Right, &["dpad_right", "interact"]),
+        (C::LeftShoulder, &["weapon_wheel"]),
+        (C::RightShoulder, &["cover"]),
+        (C::LeftStick, &["crouch", "focus"]),
+        (C::RightStick, &["look_behind", "focus"]),
+        (C::LeftTrigger, &["aim_key"]),
+        (C::RightTrigger, &["shoot_key"]),
+        (C::LeftStickUp, &["move_up"]),
+        (C::LeftStickDown, &["move_down"]),
+        (C::LeftStickLeft, &["move_left"]),
+        (C::LeftStickRight, &["move_right"]),
+    ];
+    let mut keys: PromptKeys = actions.into_iter().map(|(control, names)| (control, of(names))).collect();
+    if !mouse {
+        for (_, bound) in &mut keys {
+            bound.retain(|k| !matches!(*k, 1 | 2 | 4 | 5 | 6));
+        }
+    }
+    for (control, action) in [
+        (C::RightStickUp, "right_stick_up"),
+        (C::RightStickDown, "right_stick_down"),
+        (C::RightStickLeft, "right_stick_left"),
+        (C::RightStickRight, "right_stick_right"),
+    ] {
+        keys.push((control, if mouse { Vec::new() } else { bindings.keys(action).to_vec() }));
+    }
+    keys
+}
+
+/// The stand-in pad through the controls file: its bindings, and what the last poll saw.
+struct Bound {
+    play: play::Play,
+    watcher: bind::Watcher,
+    /// The keys held at the last poll, as virtual keys.
+    down: Vec<u8>,
+    /// The host's controller at the last poll, past its dead zone and the file's `pad_*` lines.
+    live: PadState,
+}
+
+impl Bound {
+    fn open() -> Option<Bound> {
+        bind::path()?;
+        Some(Bound {
+            play: play::Play::with(bind::load()),
+            watcher: bind::Watcher::default(),
+            down: Vec::new(),
+            live: PadState::default(),
+        })
+    }
+
+    /// The pad at a poll: the controller with the keys and the mouse buttons `buttons` (GameInput's bits) held.
+    fn poll(&mut self, keys: &[KeyState], live: PadState, buttons: u32, now: u64) -> PadState {
+        if let Some(bindings) = self.watcher.poll() {
+            self.play.bindings = bindings;
+        }
+        self.down = keys.iter().map(|k| k.virtual_key).collect();
+        self.live = PadState {
+            buttons: self.play.bindings.remap(live.buttons),
+            ..live
+        };
+        self.pad(PadState::default(), buttons, (0.0, 0.0), now)
+    }
+
+    /// The pad at a title read: as [`Self::poll`], with the mouse's `sample` (its stick, its clicks and its wheel)
+    /// and its travel `motion` since the last read.
+    fn pad(&mut self, sample: PadState, buttons: u32, motion: (f32, f32), now: u64) -> PadState {
+        let mut down = self.down.clone();
+        let clicks = (if sample.left_trigger > 0.0 { MOUSE_LEFT } else { 0 })
+            | (if sample.right_trigger > 0.0 { MOUSE_RIGHT } else { 0 });
+        down.extend(
+            [(MOUSE_LEFT, 0x01), (MOUSE_RIGHT, 0x02), (MOUSE_MIDDLE, 0x04), (MOUSE_BUTTON4, 0x05), (MOUSE_BUTTON5, 0x06)]
+                .into_iter()
+                .filter(|b| (buttons | clicks) & b.0 != 0)
+                .map(|b| b.1),
+        );
+        // The bindings take the wheel as the d-pad's left and right.
+        let wheel = (if sample.buttons & LEFT_SHOULDER != 0 { LEFT } else { 0 })
+            | (if sample.buttons & RIGHT_SHOULDER != 0 { RIGHT } else { 0 });
+        // While the title asks for its look input the mouse is the camera itself, and not the stick's.
+        let bindings = &self.play.bindings;
+        let (camera, invert_y) = (bindings.option("mouse_camera") != 0.0, bindings.option("invert_y") != 0.0);
+        let stick = if camera && camera::live(now) { (0.0, 0.0) } else { (sample.right_x, sample.right_y) };
+        let mouse = PadState {
+            buttons: wheel,
+            right_x: stick.0,
+            right_y: stick.1,
+            ..PadState::default()
+        };
+        let title = TITLE_STATE.get().map_or_else(TitleState::default, |read| read());
+        let (pad, look) = self.play.apply(mouse, &down, title, motion, now);
+        camera::set_look(camera, look.paused, look.speed, invert_y);
+        merge_pad(self.live, pad)
+    }
+
+    /// The mouse look's speed, over the switch's.
+    fn mouse_speed(&self) -> f64 {
+        f64::from(self.play.bindings.option("sensitivity")).clamp(0.05, 10.0)
+    }
+}
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -449,6 +600,8 @@ struct State {
     slow: slow::Slow,
     mouse_sensitivity: Option<f64>,
     stand_in_base: Option<PadState>,
+    /// The controls file's bindings, when there is one; else the fixed table.
+    bound: Option<Bound>,
     /// Whether the keyboard drives a stand-in pad while no real one is connected
     /// (`BAREMETAL_MOUSE=only` drops it).
     stand_in: bool,
@@ -497,6 +650,7 @@ impl Hub {
                 slow: slow::Slow::default(),
                 mouse_sensitivity: None,
                 stand_in_base: None,
+                bound: None,
                 stand_in: true,
             }),
             returned: Condvar::new(),
@@ -523,6 +677,7 @@ impl Hub {
             if mouse_look_on() {
                 state.mouse_sensitivity = Some(mouse_sensitivity());
             }
+            state.bound = Bound::open();
         }
         hub.poll();
         std::thread::spawn(move || {
@@ -615,7 +770,14 @@ impl State {
             let pad = self.slow.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad && self.stand_in).then(|| stand_in_pad(&keys, &self.slow));
+        let fallback = (!any_pad && self.stand_in).then(|| match &mut self.bound {
+            Some(bound) => {
+                let live = self.slow.dead_zone_pad(*lock(&LIVE_PAD));
+                let buttons = if self.mouse_sensitivity.is_some() { lock(&LIVE_MOUSE).raw.buttons } else { 0 };
+                bound.poll(&keys, live, buttons, now)
+            }
+            None => stand_in_pad(&keys, &self.slow),
+        });
         let fallback = self.slow.latch(FALLBACK, fallback, now);
         let update_fallback = if self.mouse_sensitivity.is_some() {
             if fallback.is_none() || live_pad_active() {
@@ -644,8 +806,12 @@ impl State {
             base
         } else {
             let held = mouse.raw.buttons;
-            let sample = mouse.look.sample(held, sensitivity);
-            let pad = merge_pad(base, sample);
+            let speed = self.bound.as_ref().map_or(1.0, Bound::mouse_speed);
+            let (sample, motion) = mouse.look.sample(held, sensitivity * speed);
+            let pad = match &mut self.bound {
+                Some(bound) => bound.pad(sample, held, motion, now()),
+                None => merge_pad(base, sample),
+            };
             if sample.right_x != 0.0 || sample.right_y != 0.0 {
                 tracing::trace!(right_x = pad.right_x, right_y = pad.right_y, "stand-in mouse look");
             }
@@ -1077,6 +1243,7 @@ pub fn add_live_mouse_motion(dx: f64, dy: f64) {
     mouse.raw.y = mouse.raw.y.saturating_add(dy.round() as i64);
     if mouse_look_on() {
         mouse.look.motion(dx, dy);
+        camera::add_motion(dx, dy);
         // A bump of the desk is not use of the mouse.
         if dx.abs() + dy.abs() >= 8.0 {
             button_hints::used(button_hints::Device::Keys);
@@ -1100,6 +1267,7 @@ pub fn release_live_mouse() {
     let mut mouse = lock(&LIVE_MOUSE);
     mouse.raw.buttons = 0;
     mouse.look.clear();
+    camera::drop_motion();
 }
 
 /// The mouse readings are on (`BAREMETAL_MOUSE`), read once.

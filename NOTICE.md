@@ -22,6 +22,9 @@ https://github.com/sahib453/WinMac
     crates/baremetal-game/src/prompts/nintendo.rs
     crates/baremetal-game/src/prompts/playstation.rs
     crates/baremetal-game/src/prompts/font.rs (its interface; the Core Text reader is new)
+    crates/baremetal-hle/src/modules/gameinput_bind.rs, controls-pc.txt
+    crates/baremetal-hle/src/modules/gameinput_play.rs, gameinput_camera.rs
+    apps/baremetal/src/title_controls.rs (the reads of the title's state)
     apps/baremetal/src/button_hints.rs (the method and two image offsets)
 
 WinMac's notice adds this term under section 7 b) of the GPL, version 3: whoever passes on any of that code, in
