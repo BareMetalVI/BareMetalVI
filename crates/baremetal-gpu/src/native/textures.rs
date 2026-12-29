@@ -1559,6 +1559,9 @@ struct Watch {
     /// Those of them that no heap entry shows: nothing looks at them until one does.
     #[cfg(target_os = "macos")]
     resting: FastMap<usize, at_use::Listed>,
+    /// Hidden candidates still compared until the GPU has passed their last possible read.
+    #[cfg(target_os = "macos")]
+    retiring: FastMap<usize, u64>,
     #[cfg(target_os = "macos")]
     looked: u64,
 }
@@ -1580,6 +1583,8 @@ impl Watch {
         self.rewritten.remove(&key);
         #[cfg(target_os = "macos")]
         self.resting.remove(&key);
+        #[cfg(target_os = "macos")]
+        self.retiring.remove(&key);
     }
 
     /// Texture `key`'s memory was read whole and holds `hash`. What it held the last time.
@@ -2815,6 +2820,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         {
             #[cfg(target_os = "macos")]
             self.own_blank_at_once(owner);
+            #[cfg(target_os = "macos")]
+            self.wake_for_share(owner);
             let tex = self.textures[&owner].texture.clone();
             self.host.register_texture(key, &tex);
             self.host.register_depth(key, &tex, &desc);
@@ -5184,9 +5191,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     pub(super) fn jobs(&self, keys: Vec<usize>) -> Vec<Job> {
-        let pools = self.host.memory();
+        Self::jobs_for(&self.host, &self.textures, &self.budget, keys)
+    }
+
+    fn jobs_for(host: &NativeHost<B>, textures: &Textures<B>, budget: &Budget, keys: Vec<usize>) -> Vec<Job> {
+        let pools = host.memory();
         let job = |key| {
-            let t = self.textures.get(&key)?;
+            let t = textures.get(&key)?;
             // Depth-stencil memory is not laid out as the host's texels are (`realize`).
             if t.info.desc().is_some_and(|d| d.format.is_depth()) || t.kept_from_memory() {
                 return None;
@@ -5205,7 +5216,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 size: t.info.size,
                 format: t.info.format,
                 dimension: t.info.dimension,
-                layout: self.budget.layout_for(key, &t.info.layout),
+                layout: budget.layout_for(key, &t.info.layout),
                 last: t.last,
                 parts: subresource::base(t, t.dropped),
                 uploaded_mips: t.uploaded_mips,
@@ -5240,23 +5251,27 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
     pub(super) fn sync_apply(&mut self, prepared: Prepared) {
-        let Title {
-            host,
-            textures,
-            barrier_mapped,
-            sync_serial,
-            hot_keys,
-            blank_keys,
-            glyph_keys,
-            stats,
-            #[cfg(target_os = "macos")]
-            write_audit,
-            #[cfg(target_os = "macos")]
-            blank_share,
-            #[cfg(target_os = "macos")]
-            budget,
-            ..
-        } = self;
+        Self::apply_to(
+            &self.host, &mut self.textures, &mut self.barrier_mapped, self.sync_serial,
+            &mut self.hot_keys, &mut self.blank_keys, &mut self.glyph_keys, &mut self.stats,
+            #[cfg(target_os = "macos")] &mut self.write_audit,
+            #[cfg(target_os = "macos")] &mut self.blank_share,
+            #[cfg(target_os = "macos")] &mut self.budget,
+            self.shared.len(), prepared,
+        );
+    }
+
+    // The pump borrows the queues and host separately while preparing a piece.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_to(
+        host: &NativeHost<B>, textures: &mut Textures<B>, barrier_mapped: &mut FastSet<usize>, sync_serial: u64,
+        hot_keys: &mut key_list::KeyList, blank_keys: &mut key_list::KeyList, glyph_keys: &mut Vec<usize>,
+        stats: &mut super::title::Stats,
+        #[cfg(target_os = "macos")] write_audit: &mut write_watch::Audit,
+        #[cfg(target_os = "macos")] blank_share: &mut blank_share::BlankShare<B::Texture>,
+        #[cfg(target_os = "macos")] budget: &mut Budget,
+        shared: usize, prepared: Prepared,
+    ) {
         let started = std::time::Instant::now();
         let mut cost = SyncCost { batches: 1, prepare: prepared.took, ..Default::default() };
         let mut read = Vec::new();
@@ -5414,7 +5429,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         });
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
             cost.upload = started.elapsed();
-            cost.log(self.shared.len());
+            cost.log(shared);
         }
     }
 }

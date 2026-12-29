@@ -258,6 +258,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let Some(t) = self.textures.get(&key).filter(|t| self.is_blank(key, t)) else {
                 continue;
             };
+            // A late wake must fill the private copy its prepared entry already names.
+            if self.rest_active && super::watch(|w| w.resting.contains_key(&key)) {
+                continue;
+            }
             let now = generation(t);
             let since = self.blank_share.since.entry(key).or_insert((now, frame));
             if since.0 != now {

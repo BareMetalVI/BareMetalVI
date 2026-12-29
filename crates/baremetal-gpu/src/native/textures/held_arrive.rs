@@ -155,6 +155,38 @@ mod tests {
     use crate::native::memory::{PoolInfo, PoolObserver};
     use crate::native::title::Wait;
 
+    #[test]
+    fn timer_release_first_shows_a_resting_picture() {
+        let mut f = crate::native::host::mirror_tests::CoveredCopies::new();
+        let (key, record) = f.resting_picture();
+        let mut slots = [0u32; 32 * 8];
+        let t = &mut f.title;
+        let heap = t.host.heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 32).unwrap();
+        slots[6 * 8..7 * 8].copy_from_slice(&record);
+        let va = f.memory.as_ptr() as u64;
+        let binding = Binding { heap: true, views: vec![(0, RootView::Cbv)], ..Binding::default() };
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: Some(binding) }));
+        list.set_compute_root_view(0, va + 0x4000);
+        list.dispatch(1, 1, 1).unwrap();
+        f.memory[0x4000 / 4] = 5;
+        let wait = Wait { address: va + 0x8000, bytes: 8, comparison: 7, reference: 1, mask: u64::MAX };
+        f.memory[0x8000 / 4..0x8000 / 4 + 2].fill(0);
+        t.keep_heap_draw_sources(std::iter::once(&list));
+        t.sync_dirty();
+        t.load_woken();
+        t.submit_synced(1, vec![(list, vec![wait])]);
+        t.woken_late();
+        assert!(!t.held.is_empty() && !heap.shows_texture(key));
+        t.held_unseen = true;
+        f.memory[0x4000 / 4] = 6;
+        f.memory[0x8000 / 4] = 1;
+        t.pump();
+        assert!(t.held.is_empty() && heap.shows_texture(key));
+        f.check_picture(key);
+    }
+
     /// A list finds what the title wrote for it up to its value: the texture that its constants name by then is made and
     /// filled when it goes, and not one that they named before. Without the look neither is. `verify` tells a look that
     /// came too early, and a list that is left although its value is there.

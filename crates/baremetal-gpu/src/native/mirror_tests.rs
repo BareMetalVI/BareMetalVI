@@ -54,6 +54,7 @@ pub(in crate::native) struct Recording {
     flushes: Cell<u64>,
     /// Texture uploads: host texture, level, slice, and whether every byte was zero.
     pub(in crate::native) uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
+    pub(in crate::native) uploads_at_submit: Cell<usize>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
@@ -463,6 +464,7 @@ impl GraphicsBackend for Recording {
         self.waits.replace(Some(waits));
     }
     fn submit_passes(&self, _: &(), work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        self.uploads_at_submit.set(self.uploads.borrow().len());
         if self.refuse_submits.get() {
             return Err(SubmitFailure::uncommitted("refused for the test"));
         }
@@ -2243,6 +2245,20 @@ impl CoveredCopies {
         let pool = PoolInfo { id: 1, base, len: memory.len() * 4, memory_entry: None };
         title.host.memory.mapped(base, pool.len, &pool, 0);
         Self { title, memory, records: Box::new([0; 8]), _notes_stay: crate::descriptor::reclaim::force(false) }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::native) fn slot_runs(&mut self, on: bool) {
+        let host = &mut self.title.host;
+        host.table_clean = true;
+        host.guest_mode = PrepMode::On;
+        host.slots = slot_runs::SlotRuns::new(if on { PrepMode::On } else { PrepMode::Off }, false);
+        host.slots.pieces = true;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::native) fn used_slot_runs(&self) -> bool {
+        self.title.host.slots.on.get()
     }
 
     pub(in crate::native) fn place(&mut self, at: usize, size: u32) -> usize {
