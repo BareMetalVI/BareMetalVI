@@ -83,7 +83,14 @@ fn installed(home: Option<PathBuf>) -> Option<PathBuf> {
 
 /// Whether a Mac with this much memory takes an installed runtime by itself.
 fn roomy(memory: u64) -> bool {
-    memory >= 24 << 30
+    memory >= 16 << 30
+}
+
+/// The model for a Mac with this much memory if the player names none: the cheaper one below 24 GB, where the
+/// base chips are.
+// shortcut: by memory, not by chip; ask the GPU's family once an M4's times are known.
+fn model_for(memory: u64) -> &'static str {
+    if memory < 24 << 30 { "lite" } else { "full" }
 }
 
 /// A runtime that is known and may be loaded.
@@ -116,7 +123,7 @@ pub fn find(scale: f32, own: bool, notes: Option<&Path>) -> Option<Found> {
             if !roomy(memory) {
                 tracing::info!(
                     memory,
-                    "FSR 4 takes about 320 MB more: below 24 GB only if BAREMETAL_FSR4 names its folder"
+                    "FSR 4 takes about 320 MB more: below 16 GB only if BAREMETAL_FSR4 names its folder"
                 );
                 return None;
             }
@@ -239,13 +246,17 @@ impl Tries {
     }
 }
 
-/// The model that `BAREMETAL_FSR4_MODEL` names.
+/// The model that `BAREMETAL_FSR4_MODEL` names, or the one for this Mac.
 fn model() -> Result<&'static CStr, String> {
-    let asked = baremetal_core::switches::FSR4_MODEL.value();
+    let mut asked = baremetal_core::switches::FSR4_MODEL.value();
+    if asked == "auto" {
+        asked = model_for(crate::metal::physical_memory()).into();
+        tracing::info!(model = %asked, "FSR 4: the model for this Mac's memory");
+    }
     let found = MODELS.iter().find(|(name, _)| *name == asked);
     found
         .map(|(_, id)| *id)
-        .ok_or_else(|| format!("no model {asked:?}: lite, lite-rg, full or full-rg"))
+        .ok_or_else(|| format!("no model {asked:?}: auto, lite, lite-rg, full or full-rg"))
 }
 
 /// Has the loaded runtime prove itself ([`prove`]), and from then on pictures are its. Its version and

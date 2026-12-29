@@ -1,11 +1,11 @@
 # FSR 4
 
-Used by itself if the player has installed the runtime, on a run whose title upscales itself (`BAREMETAL_UPSCALER=6`, as `--hardware-rays` sets it) from less than the output's size, on a Mac with 24 GB of memory or more (it takes about 320 MB; with less, name the folder yourself). Without the runtime, on an older macOS or after any fault the title's own upscaler runs, and the log says why. `BAREMETAL_FSR4=0` turns it off. Nothing of AMD's is in this repository or in our releases, and nothing is fetched: the player installs the runtime.
+Used by itself if the player has installed the runtime, on a run whose title upscales itself (`BAREMETAL_UPSCALER=6`, as `--hardware-rays` sets it) from less than the output's size, on a Mac with 16 GB of memory or more (it takes about 320 MB; with less, name the folder yourself). Without the runtime, on an older macOS or after any fault the title's own upscaler runs, and the log says why. `BAREMETAL_FSR4=0` turns it off. Nothing of AMD's is in this repository or in our releases, and nothing is fetched: the player installs the runtime.
 
 1. Install a FSR 4 runtime for Mac that hooks MetalFX (FSR4Mac, which brings `libMFXSwitch.dylib`; Apple silicon, macOS 26 or later). It is not ours; its terms are its own.
 2. Start the game: `FSR4Mac.app` is found in `/Applications` and `~/Applications`. `BAREMETAL_FSR4=<folder>` names another place, or the `MFXSwitch` folder alone.
 
-`BAREMETAL_FSR4_MODEL` picks the model: `full` (the default), `full-rg`, `lite` or `lite-rg`.
+`BAREMETAL_FSR4_MODEL` picks the model: `full`, `full-rg`, `lite` or `lite-rg`. Unset, it is `lite` below 24 GB of memory and `full` from there on. The runtime's makers measured 720p to 1080p on a base M5: 2.5 ms a picture for `lite`, 3.9 ms for `full`. An M4 has no tensor units in its GPU and takes longer; nobody has measured it.
 
 macOS refuses the library ("library load disallowed by system policy") as long as it does not trust the downloaded app. Only the player can decide that; we do not work around it.
 

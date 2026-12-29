@@ -162,7 +162,8 @@ final class ChoicesTests: XCTestCase {
         for other in ["5.4", ""] { XCTAssertEqual(state(installed: other), .otherVersion) }
         XCTAssertEqual(state(gaveUp: true), .gaveUp)
         // Where it cannot run the reason stands alone, and nothing is offered.
-        XCTAssertEqual(state(memory: 23, installed: nil), .off("Off by itself on Macs under 24 GB"))
+        XCTAssertEqual(state(memory: 8, installed: nil), .off("Off by itself on Macs under 16 GB"))
+        XCTAssertEqual(state(chip: "Apple M4", memory: 16), .on)
         XCTAssertEqual(state(installed: nil, macOS: 15), .off("Needs macOS 26 or newer"))
         for chip in ["Apple M1", "Apple M2 Max"] { XCTAssertEqual(state(rays: false, chip: chip, installed: nil), .off("Needs an M3 or newer")) }
         for lacking in [state(rays: false, memory: 16, installed: nil), state(["BAREMETAL_UPSCALER": "7"], installed: nil)] {
