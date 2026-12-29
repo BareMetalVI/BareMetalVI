@@ -902,6 +902,9 @@ metrics! {
     RootStretch => ("root_stretch", Count),
     // `BAREMETAL_ONE_ADDRESS`: inputs of structure builds read through a span, not the pool's buffer.
     OneAddress => ("one_address", Count),
+    // Compute dispatches that used title memory through another GPU address than the one it was last
+    // written through (`gfx/two_addresses.rs`).
+    TwoAddresses => ("two_addresses", Count),
     // `BAREMETAL_OWN_RANGE`: submissions with such a range in the pool table; ranges made, given back
     // (the title changed their pages), left as spans; and uses of a page at its old place too (0 if
     // the switch works).
@@ -1404,7 +1407,7 @@ impl Metric {
                     | Self::MarkNoView | Self::MarkLeftMask | Self::MarkLeftOut | Self::MarkUs
                     | Self::UnseenWaits
                     | Self::EntriesHeld | Self::EntriesHeldFor | Self::EntriesLate | Self::EntriesHeldNamed
-                    | Self::TexturesFilled | Self::EntriesOverdue | Self::OneAddress | Self::OutsideBuffer
+                    | Self::TexturesFilled | Self::EntriesOverdue | Self::OneAddress | Self::TwoAddresses | Self::OutsideBuffer
                     | Self::RootAcross | Self::RootLong | Self::RootScattered | Self::RootUnknown | Self::RootStretch
                     | Self::OwnRange | Self::OwnRangeMade | Self::OwnRangeBack | Self::OwnRangeLeft | Self::OwnRangeOld | Self::WrittenBefore
                     | Self::PlacedSearches | Self::PlacedLooked | Self::PlacedSizesMismatch
