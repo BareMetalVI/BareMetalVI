@@ -370,7 +370,10 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     #[cfg(target_os = "macos")]
-    drop(baremetal_core::wait_trace::call("list_close", this));
+    {
+        let _trace = baremetal_core::wait_trace::call("list_close", this);
+        crate::native::list_local::plan_slots(this);
+    }
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
