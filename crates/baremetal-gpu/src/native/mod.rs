@@ -104,6 +104,8 @@ pub mod shaders;
 pub mod silent;
 pub mod state;
 pub mod textures;
+#[cfg(target_os = "macos")]
+pub use textures::films::log_film_probes;
 pub mod told_slots;
 #[cfg(target_os = "macos")]
 mod timer_wake;

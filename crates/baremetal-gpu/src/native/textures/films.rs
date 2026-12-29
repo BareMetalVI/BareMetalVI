@@ -3,12 +3,21 @@
 use super::*;
 use crate::native::{ab, command_verify::PrepMode, content_hash, host::DescriptorBackend};
 use baremetal_metal::frame_time::count;
-use std::sync::OnceLock;
+use baremetal_platform::changes;
+
+mod missing;
+pub use missing::log_film_probes;
 
 pub(super) fn mode() -> PrepMode {
-    static MODE: OnceLock<PrepMode> = OnceLock::new();
-    ab::Switch::FilmsFastLook
-        .mode(*MODE.get_or_init(|| PrepMode::read(&baremetal_core::switches::FILMS_FAST_LOOK)))
+    ab::Switch::FilmsFastLook.mode(launch(changes::film_look()))
+}
+
+fn launch(value: &str) -> PrepMode {
+    match value {
+        "on" => PrepMode::On,
+        "verify-on" => PrepMode::Verify,
+        value => PrepMode::from_value(value),
+    }
 }
 
 const BYTES: usize = PROBE_PAGES * PROBE_SAMPLE;
@@ -24,6 +33,7 @@ pub(in crate::native) struct Plane {
     addresses: Option<[usize; PROBE_PAGES]>,
     last: Box<[u8; BYTES]>,
     verdict: Option<bool>,
+    miss: Option<Box<missing::Miss>>,
 }
 
 impl Plane {
@@ -40,6 +50,7 @@ impl Plane {
             addresses: None,
             last: Box::new([0; BYTES]),
             verdict: None,
+            miss: None,
         }
     }
 
@@ -229,6 +240,7 @@ pub(super) fn look<B: PresentBackend + DescriptorBackend>(
     let looked = planes.len().min(FILMS_LOOKED_AT);
     let batch = &mut planes[..looked];
     let plain = crate::native::plain_reads();
+    let remember = matches!(changes::film_look(), "on" | "verify-on");
     let (mut full, mut differs, mut reads) = (0, 0, 0);
     let mut outcomes = [false; FILMS_LOOKED_AT];
     let mut start = 0;
@@ -266,17 +278,31 @@ pub(super) fn look<B: PresentBackend + DescriptorBackend>(
         }
         if start < looked {
             // No stable pool alias. Keep probe_read's checked copies and zero fill on failure.
-            let plane = &batch[start];
+            let plane = &mut batch[start];
             let t = &textures[&plane.key];
-            let hash = probe_hash(
-                Some(&memory),
-                plane.at,
-                plane.size,
-                Some(&t.info.layout),
-                false,
-                t.partial,
-                probe_buf,
-            );
+            let mut probe = || {
+                probe_hash(
+                    Some(&memory),
+                    plane.at,
+                    plane.size,
+                    Some(&t.info.layout),
+                    false,
+                    t.partial,
+                    probe_buf,
+                )
+            };
+            let hash = if remember {
+                missing::probe(
+                    &mut plane.miss,
+                    &memory,
+                    plane.at,
+                    plane.size,
+                    mode == PrepMode::Verify,
+                    probe,
+                )
+            } else {
+                probe()
+            };
             outcomes[start] = t.probe != Some(hash);
             full += 1;
             start += 1;
@@ -316,7 +342,7 @@ mod tests {
     };
     use baremetal_formats::texture::Desc;
 
-    fn setup(bytes: &[u8]) -> Title<Recording> {
+    pub(super) fn setup(bytes: &[u8]) -> Title<Recording> {
         setup_planes(bytes, 1)
     }
 

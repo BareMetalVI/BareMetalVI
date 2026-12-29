@@ -7,6 +7,9 @@
 //! On any other OS the crate is empty.
 
 #[cfg(target_os = "macos")]
+#[path = "macos/changes.rs"]
+pub mod changes;
+#[cfg(target_os = "macos")]
 pub mod cpu;
 #[cfg(target_os = "macos")]
 pub mod lock;
