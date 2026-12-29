@@ -164,6 +164,7 @@ impl Wave {
 }
 
 pub(super) fn plan(metal: &Metal, active: &mut [(&Dispatch<'_, Metal>, BarrierBefore)]) {
+    super::two_addresses::count(metal, active);
     let skippable = plan_waves(dependency_mode(), active, |wave, dispatch| {
         wave.add_dispatch(metal, dispatch).is_some()
     });
