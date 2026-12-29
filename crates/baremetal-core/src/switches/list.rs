@@ -516,6 +516,8 @@ super::switches! {
         "1: Apple10+ min/max reduction for fully linear dynamic samplers (#528, expires 14 days after merge)";
     SAMPLE_MASK: Bool = "off", Gpu, Experimental, Number,
         "Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15)";
+    HAND_SHADERS: String = "unset", Gpu, Experimental, Value,
+        "Folder of hand-written Metal compute programs to run for the title's own (#1023, expires 14 days after merge)";
     SHADER_OPT_B: Int = "unset", Gpu, Diagnostic, Value,
         "Compute programs in a second form, with these BAREMETAL_SHADER_OPT bits too; the A/B schedule switches it live (#745)";
     SHADER_OPT_B_PICK: List = "unset", Gpu, Diagnostic, Value,

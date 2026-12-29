@@ -1368,8 +1368,14 @@ impl Compiler {
         if crate::disk::crashed(crash_key.as_bytes()) {
             return Err("Metal's compiler crashed on it on an earlier run".into());
         }
-        let (_, lib) = self.msc.convert_with(dxil, None, layout, false).map_err(|e| e.to_string())?;
-        let l = load_library(&self.dev, &lib)?;
+        // A hand-written program comes as its Metal source (`BAREMETAL_HAND_SHADERS`).
+        let l = if dxil.starts_with(b"DXBC") {
+            let (_, lib) = self.msc.convert_with(dxil, None, layout, false).map_err(|e| e.to_string())?;
+            load_library(&self.dev, &lib)?
+        } else {
+            let source = objc2_foundation::NSString::from_str(std::str::from_utf8(dxil).map_err(|e| e.to_string())?);
+            self.dev.newLibraryWithSource_options_error(&source, None).map_err(|e| e.localizedDescription().to_string())?
+        };
         let name = l
             .functionNames()
             .iter()
