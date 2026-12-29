@@ -279,6 +279,8 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 thread_local! {
     /// Lowering passes of this thread's last [`lower_graphics`].
     pub(super) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Questions [`Lower::dead_on_edge_from`] was asked, and those it walked the program for.
+    static EDGES_ASKED_AND_WALKED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// Reads of a kept value with no DXIL form in this thread's last lowering, which read 0
     /// ([`Lower::write_placed`]).
     pub(super) static KEPT_ZEROS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -774,6 +776,8 @@ struct Lower<'a> {
     lane_bits: Map<Value, V>,
     /// IR phi location by value.
     phi_at: Map<Value, (usize, usize)>,
+    /// The answers of [`Self::made_in_loop`] so far, by value and loop.
+    made_in_loops: std::cell::RefCell<Map<(Value, usize), bool>>,
     mask_phis: Map<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     /// Lane-mask joins served with their console wave's value ([`Lower::mesh_wave_join`]): asked
@@ -2008,6 +2012,7 @@ impl<'a> Lower<'a> {
             users: Default::default(),
             defs: Default::default(),
             cross_lane_vgprs: Default::default(),
+            made_in_loops: Default::default(),
             barrier_phases: Default::default(),
             guarded_const: Map::default(),
             guarded_uniform: Map::default(),
@@ -4649,6 +4654,18 @@ impl<'a> Lower<'a> {
     /// compare of a counter) are not followed: that is no loop-carried lane mask. Past many
     /// steps, taken as so.
     fn made_in_loop(&self, v: Value, body: &Set<usize>) -> bool {
+        // By address: every body asked about is one of `lane_loops`, made once.
+        let key = (v, std::ptr::from_ref(body) as usize);
+        if let Some(&made) = self.made_in_loops.borrow().get(&key) {
+            return made;
+        }
+        let made = self.find_made_in_loop(v, body);
+        self.made_in_loops.borrow_mut().insert(key, made);
+        made
+    }
+
+    /// [`Self::made_in_loop`] without its memory.
+    fn find_made_in_loop(&self, v: Value, body: &Set<usize>) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         let mask = |x: Value| st.masks.contains_key(&x) || st.highs.contains_key(&x);
@@ -18513,7 +18530,7 @@ impl<'a> Lower<'a> {
         // the constant) is no offset; any other makes `off` computed, which
         // the typed store below refuses.
         let so = so.filter(|_| {
-            !(typed && store && self.konst_operand(&HashMap::new(), site.0, inst, soffset) == Some(0))
+            !(typed && store && self.konst_operand(&Map::default(), site.0, inst, soffset) == Some(0))
         });
         let src = self
             .descriptors
@@ -20322,14 +20339,30 @@ impl<'a> Lower<'a> {
 
     fn dead_on_edge_from(&self, b: usize, n: usize, reg: Reg, bits: bool, slot: Option<u32>) -> bool {
         // `bits` only in the last retry (`DEAD_LANES`): what translated without it is unchanged.
-        if bits && !DEAD_LANES.get() {
+        if bits && !DEAD_LANES.get() || self.console_cf {
             return false;
         }
-        if self.console_cf { return false; }
+        let res = std::ptr::from_ref(self.x.res) as usize;
+        let key = (b, n, reg, bits, slot, res, HOST_LANE_JOINS.get(), prove_descriptor_relays());
+        let walks = &self.x.st.walks.0;
+        #[cfg(test)]
+        EDGES_ASKED_AND_WALKED.set((EDGES_ASKED_AND_WALKED.get().0 + 1, EDGES_ASKED_AND_WALKED.get().1));
+        if let Some(&dead) = walks.borrow().get(&key) {
+            return dead;
+        }
+        #[cfg(test)]
+        EDGES_ASKED_AND_WALKED.set((EDGES_ASKED_AND_WALKED.get().0, EDGES_ASKED_AND_WALKED.get().1 + 1));
+        let dead = self.dead_on_edge_walk(b, n, reg, bits, slot);
+        walks.borrow_mut().insert(key, dead);
+        dead
+    }
+
+    /// [`Self::dead_on_edge_from`] without its memory.
+    fn dead_on_edge_walk(&self, b: usize, n: usize, reg: Reg, bits: bool, slot: Option<u32>) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
-        let mut tainted = HashSet::new();
+        let mut tainted = Set::default();
         // Where the stale value is, each with the guards of writes since that replaced it
         // where they were on: it is still there only where all of them were off.
         type Held = BTreeMap<Reg, Vec<Bool>>;
@@ -20348,9 +20381,9 @@ impl<'a> Lower<'a> {
         // Most recent forward-edge lane conditions `(cond, holds)` known along the path from the
         // initial edge `(pred -> b)` (cleared on back edges, where loop-carried values can change).
         type Path = Vec<(Bool, bool)>;
-        type Env = HashMap<Value, u32>;
+        type Env = Map<Value, u32>;
         type State = (Env, Path);
-        type SeenStates = HashMap<(usize, Held, Bits), State>;
+        type SeenStates = Map<(usize, Held, Bits), State>;
         type Pending = BTreeMap<(usize, usize, Held, Bits), State>;
         let push_cond = |path: &mut Path, cond: Bool, holds: bool| {
             if cond == Bool::TRUE && holds || cond == Bool::FALSE && !holds {
@@ -20426,26 +20459,26 @@ impl<'a> Lower<'a> {
         let universal = |f: &Facts, wave: &Facts| !st.lockstep || f.iter().all(|c| wave.contains(c));
         // With `bits`, the lanes of each stale value's stale bits, met over the paths followed
         // (none: every lane's), for copies: a value copied is stale where its source is.
-        let mut value_facts: HashMap<Value, Facts> = HashMap::new();
+        let mut value_facts: Map<Value, Facts> = Map::default();
         // Per block reached and registers holding tainted values on entry:
         // the phi values and path conditions agreed on over all paths so far.
-        let mut at: SeenStates = HashMap::new();
+        let mut at: SeenStates = Map::default();
         // Worklist ordered by `(rpo[b], b, regs)` so forward-edge joins merge before the
         // join block is processed, avoiding quadratic re-visits across diamond chains.
         let mut pending: Pending = BTreeMap::new();
         // Per block, registers and slots: the stale-bit facts met over the paths so far, so the
         // walk keeps one state per place (fewer facts, more lanes) where paths bring different
         // facts.
-        type Met = HashMap<(usize, Held, Vec<((u8, u32), Vec<Bool>)>), Bits>;
-        let mut met: Met = HashMap::new();
+        type Met = Map<(usize, Held, Vec<((u8, u32), Vec<Bool>)>), Bits>;
+        let mut met: Met = Map::default();
         let enqueue = |b: usize,
                        n: usize,
                        mut env: Env,
                        regs: Held,
                        mut more: Bits,
                        mut path: Path,
-                       tainted: &mut HashSet<Value>,
-                       value_facts: &mut HashMap<Value, Facts>,
+                       tainted: &mut Set<Value>,
+                       value_facts: &mut Map<Value, Facts>,
                        at: &SeenStates,
                        pending: &mut Pending,
                        met: &mut Met| {
@@ -20539,11 +20572,11 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            let merge = |old_env: &HashMap<Value, u32>,
+            let merge = |old_env: &Map<Value, u32>,
                          old_path: &Path,
-                         new_env: &HashMap<Value, u32>,
+                         new_env: &Map<Value, u32>,
                          new_path: &Path| {
-                let agreed_env: HashMap<Value, u32> = old_env
+                let agreed_env: Map<Value, u32> = old_env
                     .iter()
                     .filter(|&(v, k)| new_env.get(v) == Some(k))
                     .map(|(&v, &k)| (v, k))
@@ -20578,7 +20611,7 @@ impl<'a> Lower<'a> {
         enqueue(
             b,
             n,
-            HashMap::new(),
+            Map::default(),
             init_held,
             init_bits,
             init_path,
@@ -20607,7 +20640,7 @@ impl<'a> Lower<'a> {
         let reads_tainted = |inst: &Inst,
                              regs: &Held,
                              path: &Path,
-                             fresh: &HashSet<Reg>,
+                             fresh: &Set<Reg>,
                              guard: Option<Bool>|
          -> bool {
             // `v_cndmask_b32 dst, src0, src1, mask` only selects `src0` where `mask` is false
@@ -20719,7 +20752,7 @@ impl<'a> Lower<'a> {
                 return false;
             }
             // SGPRs a guarded write replaced earlier in the block.
-            let mut fresh: HashSet<Reg> = HashSet::new();
+            let mut fresh: Set<Reg> = Set::default();
             let mut last_clean_guard: Option<Bool> = None;
             for (i, inst) in block.insts.iter().enumerate() {
                 more.masks.retain(|r, _| regs.contains_key(r));
@@ -21230,7 +21263,7 @@ impl<'a> Lower<'a> {
                           mut regs: Held,
                           mut more: Bits,
                           mut path: Path,
-                          tainted: &mut HashSet<Value>| match into(t) {
+                          tainted: &mut Set<Value>| match into(t) {
                 Some(n) => {
                     // A guard's and branch's values are a trip's: on the next one they tell nothing.
                     if self.rpo[t] <= self.rpo[b] {
@@ -21274,7 +21307,7 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (mut no, mut yes) = self.can_be(when, &env, &mut HashMap::new());
+                    let (mut no, mut yes) = self.can_be(when, &env, &mut Map::default());
                     // With `bits`, a branch on an SCC the path's values fix (an AND with 0's) goes
                     // one way only, whatever the structure's condition for it says.
                     if bits
@@ -21414,7 +21447,7 @@ impl<'a> Lower<'a> {
     /// no trip round it runs again): every trip round it gives the atom the same value.
     fn made_off(&self, c: Bool, cycle: &[bool]) -> bool {
         let mut stack = vec![c];
-        let mut seen = HashSet::new();
+        let mut seen = Set::default();
         while let Some(c) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(c) else { continue };
             if !seen.insert(c) {
@@ -21436,12 +21469,12 @@ impl<'a> Lower<'a> {
 
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
-    fn touches(&self, b: Bool, env: &HashMap<Value, u32>, tainted: &HashSet<Value>) -> bool {
+    fn touches(&self, b: Bool, env: &Map<Value, u32>, tainted: &Set<Value>) -> bool {
         if tainted.is_empty() {
             return false;
         }
         let mut stack = vec![b];
-        let mut seen = HashSet::new();
+        let mut seen = Set::default();
         while let Some(b) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
@@ -21478,7 +21511,7 @@ impl<'a> Lower<'a> {
 
     /// The lane's bit of the lane mask joined at phi `v` (an [`Atom::Phi`]), where `env` holds
     /// the mask none or all lanes: both dwords' phis for a Wave64 program.
-    fn joined_mask(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
+    fn joined_mask(&self, env: &Map<Value, u32>, v: Value) -> Option<bool> {
         let &(b, i) = self.phi_at.get(&v)?;
         let phis = &self.x.p.blocks[b].phis;
         let Reg::S(c) = phis[i].reg else { return None };
@@ -21503,8 +21536,8 @@ impl<'a> Lower<'a> {
     fn can_be(
         &self,
         b: Bool,
-        env: &HashMap<Value, u32>,
-        memo: &mut HashMap<Bool, (bool, bool)>,
+        env: &Map<Value, u32>,
+        memo: &mut Map<Bool, (bool, bool)>,
     ) -> (bool, bool) {
         if b == Bool::TRUE || b == Bool::FALSE {
             return (b == Bool::FALSE, b == Bool::TRUE);
@@ -22286,7 +22319,7 @@ impl<'a> Lower<'a> {
 
     /// The constant `v` holds, `env` giving phi values: moves of constants (and `src_scc` after
     /// a single-predecessor `s_cbranch_scc0`/`s_cbranch_scc1` edge).
-    fn konst(&self, env: &HashMap<Value, u32>, v: Value) -> Option<u32> {
+    fn konst(&self, env: &Map<Value, u32>, v: Value) -> Option<u32> {
         if let Some(&k) = env.get(&v) {
             return Some(k);
         }
@@ -22405,7 +22438,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn konst_operand(&self, env: &HashMap<Value, u32>, b: usize, inst: &Inst, op: &Operand) -> Option<u32> {
+    fn konst_operand(&self, env: &Map<Value, u32>, b: usize, inst: &Inst, op: &Operand) -> Option<u32> {
         match *op {
             Operand::Const(253) => self.branch_known_scc(b, inst),
             Operand::Const(c) => crate::resource::inline(c),
@@ -22420,7 +22453,7 @@ impl<'a> Lower<'a> {
 
     /// The lane's bit of the 32-bit integer compare writing `v` (a VALU
     /// result before EXEC masking, or SCC), when its operands are constants.
-    fn compared(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
+    fn compared(&self, env: &Map<Value, u32>, v: Value) -> Option<bool> {
         let (b, i) = self.def_site(v)?;
         let inst = &self.x.p.blocks[b].insts[i];
         let name = inst.name();
@@ -26701,6 +26734,19 @@ mod tests {
         let tail = [&DPP_V2_FROM_V1[..], &read_and_branch(2)].concat();
         let dpp = if_else_over_a_timestamp(ELSE, &tail);
         assert!(kept_refusal(&dpp).is_some(), "a kept join read by DPP translated");
+    }
+
+    /// A program lowered in several passes asks about the same edges in each: they are walked once
+    /// (#814).
+    #[test]
+    fn the_passes_of_a_lowering_walk_each_edge_once() {
+        use crate::resource::tests::WATERFALL_JOINED_MIXED_WAVE32;
+        super::EDGES_ASKED_AND_WALKED.set((0, 0));
+        let (layout, used) = texture_and_uav_tables();
+        lower_wave(WATERFALL_JOINED_MIXED_WAVE32, layout, used, false).unwrap();
+        assert!(super::PASSES.get() > 1, "one pass has nothing to share");
+        let (asked, walked) = super::EDGES_ASKED_AND_WALKED.get();
+        assert!(walked > 0 && walked < asked, "{walked} walks for {asked} questions");
     }
 
     #[test]
