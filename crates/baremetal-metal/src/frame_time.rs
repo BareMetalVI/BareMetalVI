@@ -1063,6 +1063,9 @@ metrics! {
     EncodeDispatchesMoved => ("encode_dispatches_moved", Count),
     EncodeDispatchesChecked => ("encode_dispatches_checked", Count),
     EncodeDispatchesDiffers => ("encode_dispatches_differs", Count),
+    // `BAREMETAL_MERGE_DRAWS`: mesh draws of the title that ran in a merged one, and those.
+    MergedDraws => ("merged_draws", Count),
+    MergedRuns => ("merged_runs", Count),
     EncodePasses => ("encode_passes", Ms),
     EncodePassesMoved => ("encode_passes_moved", Count),
     EncodePassesChecked => ("encode_passes_checked", Count),
@@ -1375,7 +1378,7 @@ impl Metric {
                     | Self::EncodeDrawsChecked | Self::EncodeDrawsDiffers
                     | Self::EncodeDispatches | Self::EncodeDispatchesMoved
                     | Self::EncodeDispatchesChecked | Self::EncodeDispatchesDiffers
-                    | Self::EncodePasses | Self::EncodePassesMoved
+                    | Self::EncodePasses | Self::EncodePassesMoved | Self::MergedDraws | Self::MergedRuns
                     | Self::EncRender | Self::EncCompute | Self::EncBlit
                     | Self::HeapSets | Self::SetCommit | Self::SetAdds | Self::SetRemoves
                     | Self::ResidencyDeadListed | Self::ResidencyWalkSkipped | Self::ResidencyDeadMismatch

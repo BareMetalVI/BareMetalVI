@@ -331,6 +331,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     // Under Wine (D3DMetal), 64-bit image atomics run under locks: its own
     // leave the texels untouched (`emit`, "Atomic locks").
     let options = baremetal_shader::emit::Options {
+        merged_draws: false,
         volume_uav_range: false,
         frame_seconds_at: None,
         view_marks: true,

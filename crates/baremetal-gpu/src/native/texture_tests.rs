@@ -2668,6 +2668,73 @@ fn a_dispatch_mesh_x_record_draws_the_groups_its_first_word_holds() {
     }
 }
 
+/// `BAREMETAL_MERGE_DRAWS` on the way the title's draws take: a console pipeline whose stages are
+/// guessed, root constants and `DISPATCH_MESH_X` records through the list's calls, and the residency
+/// this Mac starts with. Twelve overlapping draws give the same pixels as one by one. Needs the
+/// switch in the environment.
+#[test]
+fn a_guessed_pipelines_mesh_draws_merge() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !baremetal_metal::gfx::merges() {
+        eprintln!("skipped: BAREMETAL_MERGE_DRAWS is not 1");
+        return;
+    }
+    let Some(pool) = pool(9220, 8) else { return };
+    let (ms, ps) = super::mesh_tests::merge_programs();
+    let key = 0xDEAD_BEF3usize;
+    glue::install_test_guessed_pipeline(key, &ms, &ps);
+    let heap = crate::descriptor::test_heap(false, 4);
+    let handle = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+    const GROUPS: [u32; 12] = [1, 2, 0, 3, 0, 0, 1, 2, 1, 0, 5, 0];
+    let records = 0x1_8000;
+    for (n, &groups) in GROUPS.iter().enumerate() {
+        pool.write(records + 16 * n, &[groups, 0, 0x5, 0x1234_5678]); // only the first is a count
+    }
+    let start = std::time::Instant::now();
+    let in_time = || assert!(start.elapsed().as_secs() < 30, "a pipeline is not made");
+    let draw = |at: usize| {
+        let rt = crate::resource::test_texture_at(pool.va(0x2000 * at), (16, 16), 1, 28, Swizzle::SW_64KB_R_X.0, 1);
+        crate::descriptor::create_rtv(std::ptr::null(), rt, std::ptr::null(), handle);
+        let list = crate::list::test_list(false, std::ptr::null());
+        glue::set_pipeline(list, key as This);
+        slot::<extern "system" fn(This, u32, *const u64, i32, *const u64)>(list, 0x190)(list, 1, &handle, 0, std::ptr::null());
+        let mut pso = None;
+        for n in 0..GROUPS.len() {
+            let x = -0.875 + 0.25 * (n % 8) as f32;
+            for (s, v) in [0.3, x, 0.25, (n + 1) as f32 / 16.0].into_iter().enumerate() {
+                glue::root_constants(list, false, s as u32, 0, &[v.to_bits()]);
+            }
+            let before = with_list(list, |_, l| l.list.cmds.len()).unwrap();
+            // Put off while Metal still compiles the pipeline.
+            while with_list(list, |_, l| l.list.cmds.len()).unwrap() == before {
+                in_time();
+                glue::dispatch_mesh(list, [0, 1, 1], Some(pool.va(records + 16 * n)));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            pso = with_list(list, |_, l| match l.list.cmds.last() {
+                Some(crate::native::list::Cmd::Draw { pso, .. }) => Some(pso.clone()),
+                _ => None,
+            }).unwrap();
+        }
+        run_title_list(list);
+        (read_mip(rt as usize, 0, 16, 16).as_chunks::<4>().0.to_vec(), pso.expect("a draw"))
+    };
+    baremetal_metal::gfx::set_merge_draws(Some(false));
+    let (apart, _) = draw(0);
+    let colours: std::collections::BTreeSet<_> = apart.iter().collect();
+    assert!(colours.len() >= 5, "the draws one by one show too little: {colours:?}");
+    baremetal_metal::gfx::set_merge_draws(None);
+    let (_, pso) = draw(1);
+    while pso.merge_ready().is_none() {
+        in_time();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(pso.merge_ready(), Some(true), "the variant was refused");
+    let before = baremetal_metal::gfx::MERGED_RUNS.load(Relaxed);
+    assert_eq!(draw(2).0, apart);
+    assert_eq!(baremetal_metal::gfx::MERGED_RUNS.load(Relaxed) - before, 1, "the twelve are one run");
+}
+
 /// A list with a mesh pipeline (one triangle covering the target, red) bound and a 16x16 RGBA8
 /// target at `pool` offset `at`, after `call` records its mesh dispatch through the method table;
 /// the target's pixels once the list ran.

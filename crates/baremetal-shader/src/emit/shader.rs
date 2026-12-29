@@ -20,6 +20,12 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// view at index `i`, in 256ths of a mip ([`VIEW_MIN_LOD_STEPS`]; 0 for
 /// none).
 pub const VIEW_STRIDES: u8 = 255;
+/// The root SRV slot (`t254` in [`ROOT_CBV_SPACE`]) of the draw table of a merged run of mesh
+/// draws (`emit::Options::merged_draws`).
+pub const DRAW_TABLE: u8 = 254;
+/// The semantic of the per-primitive element in which a merged mesh program passes its draw to the
+/// pixel program.
+pub const DRAW_SEMANTIC: &str = "MERGEDDRAW";
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// Steps of a mip in a minimum LOD clamp of the view-stride table.
@@ -193,6 +199,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// A pixel program of a merged run of draws: heap indices from user data differ between the
+    /// lanes of a wave.
+    pub draws_mixed: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The thread-group size the host runs, where it is not [`Self::threads`] (the console's):
@@ -276,6 +285,7 @@ impl Shader {
             texture_reads: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            draws_mixed: false,
             threads: None,
             host_threads: None,
             notes: Notes::default(),
@@ -668,6 +678,8 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
+        // A merged run's pixels of several draws can share a wave.
+        let nonuniform = nonuniform || self.draws_mixed;
         self.nonuniform_handles += u32::from(nonuniform);
         // An index past the host's heap faults the device (a console shader
         // reads whatever memory follows its heap): the last slot instead.

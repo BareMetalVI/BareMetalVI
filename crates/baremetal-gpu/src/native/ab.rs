@@ -59,6 +59,7 @@ pub(super) enum Switch {
     HeldArrive,
     CheckEarly,
     LightLayers,
+    MergeDraws,
     KeepTypedViews,
     EncodeDispatches,
     EncodePasses,
@@ -117,7 +118,7 @@ pub(super) enum Switch {
 
 impl Switch {
     /// A switch with levels has an entry for each, one after the other: `2` turns on the first two.
-    const ALL: [(Self, switches::Switch); 99] = [
+    const ALL: [(Self, switches::Switch); 100] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
@@ -164,6 +165,7 @@ impl Switch {
         (Self::HeldArrive, switches::HELD_ARRIVE),
         (Self::CheckEarly, switches::CHECK_EARLY),
         (Self::LightLayers, switches::LIGHT_LAYERS),
+        (Self::MergeDraws, switches::MERGE_DRAWS),
         (Self::KeepTypedViews, switches::KEEP_TYPED_VIEWS),
         (Self::EncodeDispatches, switches::ENCODE_DISPATCHES),
         (Self::EncodePasses, switches::ENCODE_PASSES),
@@ -600,6 +602,7 @@ pub(super) fn present(shown: bool, submit_order: &Mutex<()>) {
         }
         baremetal_metal::gfx::set_encode_thread(Switch::EncodeThread.selected(overrides));
         baremetal_metal::gfx::set_encode_draws(Switch::EncodeDraws.selected(overrides));
+        baremetal_metal::gfx::set_merge_draws(Switch::MergeDraws.selected(overrides));
         baremetal_metal::gfx::set_encode_dispatches(Switch::EncodeDispatches.selected(overrides));
         baremetal_metal::gfx::set_encode_passes(Switch::EncodePasses.unfenced(overrides));
         baremetal_metal::gfx::set_encode_submission(Switch::EncodeSubmission.unfenced(overrides));

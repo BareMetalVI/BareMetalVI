@@ -45,6 +45,9 @@ mod marks;
 pub use marks::{Why, because};
 mod pack;
 pub use pack::{holds_packed, pack_textures, unpack_texture};
+pub(crate) mod merge_draws;
+pub(crate) use merge_draws::MERGED_KIND;
+pub use merge_draws::{RUNS as MERGED_RUNS, Source as MergeSource, Stages as MergedStages, merges, set_merge_draws};
 mod parallel_submit;
 pub(crate) mod rec;
 pub use rec::{encode_dispatches::set_encode_dispatches, encode_draws::set_encode_draws, encode_let_go::set_encode_let_go, encode_passes::set_encode_passes, encode_submission::set_encode_submission, hold_encode_thread, set_encode_thread, wait_handed_off};
@@ -1277,6 +1280,11 @@ pub struct RenderPipeline {
     /// Each stage's static samplers, which the stage's argument buffer points at.
     vs_static: Option<StaticSamplers>,
     ps_static: Option<StaticSamplers>,
+    /// Where the mesh and the pixel stage's user data lie in their arguments ([`merge_draws`]).
+    user: [Option<[usize; 2]>; 2],
+    /// Its variant for merged runs of draws, and what that one is described by until it is given its source.
+    merge: std::cell::OnceCell<merge_draws::Variant>,
+    merge_desc: Cell<Option<Box<OwnedDesc>>>,
 }
 
 /// One shader stage's static samplers, as Apple's converter reads them: not built into the
@@ -2305,13 +2313,24 @@ impl Metal {
         &self,
         layout: Option<&baremetal_backend::backend::RootLayout>,
     ) -> Result<Option<StaticSamplers>, String> {
+        match layout.filter(|l| !l.static_samplers.is_empty()) {
+            Some(l) => Self::static_samplers_of(&self.dev, self.msc()?, Some(l)),
+            None => Ok(None),
+        }
+    }
+
+    /// [`Self::static_samplers`], on any thread.
+    fn static_samplers_of(
+        dev: &ProtocolObject<dyn MTLDevice>,
+        msc: &crate::msc::Msc,
+        layout: Option<&baremetal_backend::backend::RootLayout>,
+    ) -> Result<Option<StaticSamplers>, String> {
         let Some(l) = layout.filter(|l| !l.static_samplers.is_empty()) else {
             return Ok(None);
         };
         // The converter's layout names the table as a table resource with no register.
         // With no table in the layout there is nothing to fill: the pipeline is still made.
-        let Some(offset) = self
-            .msc()?
+        let Some(offset) = msc
             .locations(l)
             .map_err(|e| e.to_string())?
             .iter()
@@ -2320,8 +2339,7 @@ impl Metal {
         else {
             return Ok(None);
         };
-        let table = self
-            .dev
+        let table = dev
             .newBufferWithLength_options(
                 l.static_samplers.len() * ENTRY,
                 MTLResourceOptions::StorageModeShared,
@@ -2329,7 +2347,7 @@ impl Metal {
             .ok_or("no static sampler table")?;
         let mut samplers = Vec::new();
         for (n, w) in l.static_samplers.iter().enumerate() {
-            let s = static_sampler(&self.dev, w)?;
+            let s = static_sampler(dev, w)?;
             let bias = f32::from_bits(w[4]);
             let bias = if bias.is_nan() {
                 0.0
@@ -3990,6 +4008,9 @@ impl RenderPipeline {
             object_static: None,
             vs_static: None,
             ps_static: None,
+            user: [None; 2],
+            merge: std::cell::OnceCell::new(),
+            merge_desc: Cell::new(None),
         }
     }
 
@@ -4355,6 +4376,9 @@ impl Metal {
             } else {
                 None
             },
+            user: [d.mesh.as_ref().map_or(d.vs_layout, |m| m.layout), d.ps_layout].map(merge_draws::user_bytes),
+            merge: std::cell::OnceCell::new(),
+            merge_desc: Cell::new((d.mesh.is_some() && merge_draws::merges()).then(|| Box::new(OwnedDesc::without_stages(d)))),
         })
     }
 }
@@ -5950,6 +5974,7 @@ const GATE: &str = r#"
 using namespace metal;
 static void gate_one(device const uint *count, device const uint *record, device uint *out,
                      uint4 at, uint4 trace, device atomic_uint *stats) {
+    if (at.w == 7u) { gate_run(record, out); return; }
     bool run = at.z == 0u || at.x < count[0];
     // Kind 4, the console's `DispatchMeshX` record: the group count X, then words that are not
     // counts (reserved, parent group and payload), so Y and Z are 1.
@@ -6041,6 +6066,8 @@ kernel void gates(constant GateEntry *table [[buffer(20)]],
 pub(crate) struct GateRecord<'a> {
     pub(crate) count: Option<(&'a Buffer, *const u8, u32)>,
     pub(crate) record: (&'a Buffer, *const u8),
+    /// What the record itself points at ([`MERGED_KIND`]).
+    pub(crate) reads: &'a [&'a Buffer],
     pub(crate) words: u32,
     pub(crate) kind: u32,
     pub(crate) pipe: u32,
@@ -6049,6 +6076,11 @@ pub(crate) struct GateRecord<'a> {
 /// Bytes between two records' words in what [`Metal::encode_gates_into`] writes: the five words a
 /// record runs at most, then as many for what it asked for.
 pub(crate) const GATE_STRIDE: usize = 40;
+
+/// `GATE` and what it calls.
+fn gate_source() -> String {
+    [merge_draws::GATE_RUN, GATE].concat()
+}
 
 /// Compiles the `GATE` MSL library once and builds both `"gate"` and `"gates"` compute
 /// pipelines eagerly during `Metal::new()` (cached per `MTLDevice::registryID()`).
@@ -6082,7 +6114,7 @@ pub(crate) fn precompile_gate(
             .map_err(|e| e.localizedDescription().to_string())
     };
     let lib = dev
-        .newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(GATE), None)
+        .newLibraryWithSource_options_error(&objc2_foundation::NSString::from_str(&gate_source()), None)
         .map_err(|e| e.localizedDescription().to_string());
     let pair = (build("gate", &lib), build("gates", &lib));
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -6096,6 +6128,7 @@ impl Metal {
     fn retire_gate_rings(&self, mark: u64) {
         self.gate_ring.borrow_mut().retire_submitted(mark);
         self.gate_table_ring.borrow_mut().retire_submitted(mark);
+        self.merge_tables.borrow_mut().retire(mark);
         self.compare_checks(mark);
     }
 
@@ -6113,7 +6146,7 @@ impl Metal {
                 let lib = self
                     .dev
                     .newLibraryWithSource_options_error(
-                        &objc2_foundation::NSString::from_str(GATE),
+                        &objc2_foundation::NSString::from_str(&gate_source()),
                         None,
                     )
                     .map_err(|e| e.localizedDescription().to_string())?;
@@ -6514,6 +6547,8 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
     ) -> Result<(), String> {
+        let merged = self.merge_pass(rp, set_on_queue)?;
+        let rp = merged.as_ref().unwrap_or(rp);
         // SAFETY: a reader comes with a pass that stays as it is while it has clones.
         if unsafe { self.hand_over_pass(cb, rp, reader, set_on_queue, order, attached_heaps) }? {
             return Ok(());
@@ -7946,6 +7981,9 @@ mod render_target_tests {
             object_static: None,
             vs_static: None,
             ps_static: None,
+            user: [None; 2],
+            merge: std::cell::OnceCell::new(),
+            merge_desc: Cell::new(None),
         }
     }
 
@@ -10890,9 +10928,9 @@ mod unaligned_typed_view_tests {
         let p1 = b1.base as *const u8;
         let p2 = b2.base as *const u8;
         let gate_records = [
-            GateRecord { count: Some((&b1, p1, 0)), record: (&b1, p1), words: 3, kind: 2, pipe: 1 },
-            GateRecord { count: Some((&b1, p1, 1)), record: (&b2, p2), words: 3, kind: 2, pipe: 2 },
-            GateRecord { count: None, record: (&b1, p1), words: 3, kind: 2, pipe: 3 },
+            GateRecord { count: Some((&b1, p1, 0)), record: (&b1, p1), reads: &[], words: 3, kind: 2, pipe: 1 },
+            GateRecord { count: Some((&b1, p1, 1)), record: (&b2, p2), reads: &[], words: 3, kind: 2, pipe: 2 },
+            GateRecord { count: None, record: (&b1, p1), reads: &[], words: 3, kind: 2, pipe: 3 },
         ];
         let (out, base_off) = m.gate_buffer(gate_records.len()).unwrap();
         m.encode_gates_into(&e, &gate_records, false, (&out, base_off, 0), None, true).unwrap();
@@ -11090,7 +11128,7 @@ mod unaligned_typed_view_tests {
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
         let p = buf.base as *const u8;
         let many: Vec<_> = (0..120)
-            .map(|i| GateRecord { count: Some((&buf, p, i)), record: (&buf, p), words: 3, kind: 2, pipe: i })
+            .map(|i| GateRecord { count: Some((&buf, p, i)), record: (&buf, p), reads: &[], words: 3, kind: 2, pipe: i })
             .collect();
         let q = m.create_queue().unwrap();
         let cb = q.0.commandBuffer().unwrap();
@@ -11166,6 +11204,7 @@ mod unaligned_typed_view_tests {
             count: None,
             // SAFETY: `i * 16 < 256`.
             record: (&buf, unsafe { ptr.add(i * 16) }),
+            reads: &[],
             words: 3,
             kind,
             pipe: i as u32,
