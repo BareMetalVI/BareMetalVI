@@ -425,8 +425,13 @@ pub(super) fn by_index() -> Option<impl Fn(usize)> {
     })
 }
 
+#[cfg(test)]
+thread_local! { static TEST_REST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 /// `BAREMETAL_TEXTURE_AT_REST`.
 pub(super) fn rests() -> bool {
+    #[cfg(test)]
+    if TEST_REST.get() { return true; }
     static ON: OnceLock<bool> = OnceLock::new();
     mode().0 && super::super::ab::Switch::TextureAtRest.enabled(*ON.get_or_init(|| baremetal_core::switches::TEXTURE_AT_REST.on()))
 }
@@ -435,18 +440,44 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
     /// Lets the listed textures rest that no heap entry shows, an eighth of the list at each call. Those to be read now:
     /// an entry shows them again, or nothing is to rest (`on`).
     pub(super) fn let_rest(&mut self, on: bool) -> Vec<usize> {
+        self.rest_active = on;
         let mut woken = self.wake_shown();
         if !on {
-            woken.extend(watch(|w| wake(w, w.resting.keys().copied().collect())));
+            woken.extend(watch(|w| {
+                w.retiring.clear();
+                wake(w, w.resting.keys().copied().collect())
+            }));
             return woken;
         }
         let part = self.sync_serial as usize % 8;
         let mut keys: Vec<usize> = watch(|w| w.rewritten.keys().copied().filter(|key| key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61 == part).collect());
         keys.retain(|&key| {
             is_placed_key(key) && !self.unloaded.contains(&key) && !self.is_named(key)
+                && !self.grown.contains(&key) && !self.blank_share.shares(key)
                 && self.textures.get(&key).is_some_and(|t| t.last.is_some() && self.evictable(key, t))
         });
         keys.iter().for_each(|&key| self.host.shown_by_none(key));
+        // An entry can disappear while submitted work still reads the copy. Keep comparing
+        // until that work retires. Any intervening show cancels the mark in wake().
+        if !keys.is_empty() && let Some(mark) = self.host.backend.work_mark() {
+            let idle = self.host.backend.work_done(mark);
+            watch(|w| {
+                // Many keys share a mark. Bound completion queries by distinct marks.
+                let (mut through, mut busy) = (0, mark);
+                keys.retain(|key| {
+                    let before = w.retiring.get(key).copied().unwrap_or(mark);
+                    if idle || before <= through || before < busy && self.host.backend.work_done(before) {
+                        through = through.max(before);
+                        w.retiring.remove(key);
+                        true
+                    } else {
+                        busy = busy.min(before);
+                        w.retiring.insert(*key, before);
+                        false
+                    }
+                });
+            });
+        }
         count(Metric::TextureRested, keys.len() as u64);
         watch(|w| for key in keys {
             if let Some(listed) = w.rewritten.remove(&key) { w.resting.insert(key, listed); }
@@ -456,16 +487,61 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
 
     /// The textures at rest that an entry shows by now, listed again: their copies may be old.
     fn wake_shown(&mut self) -> Vec<usize> {
-        let mut keys = self.host.take_fresh();
-        if keys.is_empty() || watch(|w| w.resting.is_empty()) {
+        Self::shown_keys(&self.host, &self.copies_of, &self.shared_by_view)
+    }
+
+    fn shown_keys(
+        host: &super::NativeHost<B>, copies: &FastMap<usize, (usize, super::TextureInfo)>,
+        shared: &FastMap<usize, usize>,
+    ) -> Vec<usize> {
+        let mut keys = host.take_fresh();
+        if keys.is_empty() || watch(|w| w.resting.is_empty() && w.retiring.is_empty()) {
             return Vec::new();
         }
-        // An entry may name a texture that shares the copy of one at rest since.
         for i in 0..keys.len() {
-            let owner = self.owner_of(keys[i]);
-            keys.extend([owner, self.sharing_object(owner).unwrap_or(owner)]);
+            let owner = copies.get(&keys[i]).map_or(keys[i], |v| v.0);
+            if owner != keys[i] { keys.push(owner); }
+            if let Some(&object) = shared.get(&owner) { keys.push(object); }
         }
         watch(|w| wake(w, keys))
+    }
+
+    /// The very same mirrors the piece consumes, including a release scan or a timer pump.
+    /// No new table walk, no second comparison of frequently written textures.
+    pub(in crate::native) fn prepared_wakes(
+        host: &super::NativeHost<B>, textures: &super::Textures<B>, budget: &super::Budget,
+        copies: &FastMap<usize, (usize, super::TextureInfo)>, shared: &FastMap<usize, usize>,
+    ) -> Vec<super::Job> {
+        let mut keys = Self::shown_keys(host, copies, shared);
+        if keys.is_empty() { return Vec::new(); }
+        Self::exclude_writers(host, copies, shared, &mut keys);
+        // Only loaded, private copies rest. Growth replaces the serial and releases the
+        // watch. Use the normal CPU read and apply path with the already prepared views.
+        Self::jobs_for(host, textures, budget, keys)
+    }
+
+    fn exclude_writers(
+        host: &super::NativeHost<B>, copies: &FastMap<usize, (usize, super::TextureInfo)>,
+        shared: &FastMap<usize, usize>, keys: &mut Vec<usize>,
+    ) {
+        for key in host.gpu_written_now() {
+            let owner = copies.get(&key).map_or(key, |v| v.0);
+            let owner = shared.get(&owner).copied().unwrap_or(owner);
+            keys.retain(|&k| k != owner);
+        }
+    }
+
+    /// An object sharing this copy could use it directly, without a heap entry.
+    pub(super) fn wake_for_share(&mut self, owner: usize) {
+        if !self.rest_active { return; }
+        let mut keys = watch(|w| {
+            w.retiring.remove(&owner);
+            if w.resting.contains_key(&owner) { wake(w, vec![owner]) } else { Vec::new() }
+        });
+        if !keys.is_empty() {
+            Self::exclude_writers(&self.host, &self.copies_of, &self.shared_by_view, &mut keys);
+            if !keys.is_empty() { self.load_now(keys); }
+        }
     }
 
     /// Reads those before the work of a submission whose sync is done, and with them what is written often and is not what
@@ -490,9 +566,10 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
         keys
     }
 
-    /// The work of a submission is encoded: counts those that an entry has shown only since [`Self::load_woken`] and whose
-    /// copies are old. They are read at the next.
+    /// Keep the original post-submit drain only when rest is off. With rest on the pump
+    /// drains before encoding. Leave any later shows queued for the next piece, even on a timer.
     pub(in crate::native) fn woken_late(&mut self) {
+        if self.rest_active { return; }
         let keys = self.wake_shown();
         let old = self.not_as_memory(keys);
         count(Metric::TextureWokenLate, old.len() as u64);
@@ -502,7 +579,10 @@ impl<B: PresentBackend + super::super::host::DescriptorBackend> Title<B> {
 
 /// Lists those of `keys` again that are at rest.
 fn wake(w: &mut Watch, mut keys: Vec<usize>) -> Vec<usize> {
-    keys.retain(|key| w.resting.remove(key).map(|l| enter(w, *key, l.entry, l.uploads, l.written)).is_some());
+    keys.retain(|key| {
+        if !w.retiring.is_empty() { w.retiring.remove(key); }
+        w.resting.remove(key).map(|l| enter(w, *key, l.entry, l.uploads, l.written)).is_some()
+    });
     count(Metric::TextureWoken, keys.len() as u64);
     keys
 }
@@ -567,6 +647,130 @@ mod tests {
     use super::*;
     use crate::native::host::mirror_tests::CoveredCopies;
     use baremetal_formats::texture::{Desc, Dimension, Layout};
+
+    impl CoveredCopies {
+        /// A hidden placed texture with two uploads, then a third picture drawn while it rests.
+        pub(in crate::native) fn resting_picture(&mut self) -> (usize, [u32; 8]) {
+            TEST_REST.set(true);
+            let key = self.place(0, 32);
+            self.title.sync_dirty();
+            self.memory[5] = 1;
+            watch(|w| w.dirty.insert(key));
+            self.title.sync_dirty();
+            assert_eq!(self.title.uploads_of(key), 2);
+            self.title.textures.get_mut(&key).unwrap().hot_until = 0;
+            watch(|w| list(w, 0, key, &self.title.textures[&key]));
+            for _ in 0..8 {
+                self.title.sync_serial += 1;
+                self.title.let_rest(true);
+            }
+            assert!(watch(|w| w.resting.contains_key(&key)));
+            // The linear rows have a padded pitch.
+            self.memory[..self.title.textures[&key].info.size / 4].fill(0);
+            let address = self.memory.as_ptr() as u64;
+            let mut words = [0; 16];
+            (words[0], words[1], words[5]) = (28, 4, 1);
+            (words[10], words[11]) = (address as u32, (address >> 32) as u32);
+            let mut record = [0u32; 8];
+            crate::descriptor::record(record.as_mut_ptr() as u64, crate::descriptor::View::Placed(false, [32; 14], words));
+            self.title.host.backend.uploads.borrow_mut().clear();
+            (key, record)
+        }
+
+        pub(in crate::native) fn check_picture(&self, key: usize) {
+            let backend = &self.title.host.backend;
+            assert_eq!(backend.uploads_at_submit.get(), 1, "upload before submission");
+            assert!(backend.uploads.borrow()[0].3, "the new picture is all zero");
+            assert_eq!(self.title.uploads_of(key), 3);
+            TEST_REST.set(false);
+        }
+    }
+
+    #[test]
+    fn a_bounded_table_first_shows_a_resting_picture_during_execution() {
+        use crate::native::list::{Binding, ComputePso, NativeList};
+        use std::rc::Rc;
+        for (locked, slots) in [(false, true), (true, false), (true, true), (false, false)] {
+            let mut f = CoveredCopies::new();
+            f.slot_runs(slots);
+            let (key, record) = f.resting_picture();
+            let mut slot = [0u32; 8];
+            let t = &mut f.title;
+            let heap = t.host.heap(baremetal_backend::resources::HeapKind::Resource, slot.as_mut_ptr() as u64, 1).unwrap();
+            let binding = Binding { table_entries: vec![(0, 1)], ..Binding::default() };
+            let mut list = NativeList::default();
+            list.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: Some(binding) }));
+            list.set_compute_root_table(0, &heap, 0);
+            list.dispatch(1, 1, 1).unwrap();
+            slot.copy_from_slice(&record);
+            if !locked {
+                t.keep_heap_draw_sources(std::iter::once(&list));
+                t.sync_dirty();
+            }
+            t.load_woken();
+            assert!(!heap.shows_texture(key));
+            assert!(watch(|w| w.resting.contains_key(&key)));
+            if locked {
+                t.submit(1, vec![(list, vec![])]);
+            } else {
+                t.submit_synced(1, vec![(list, vec![])]);
+            }
+            t.woken_late();
+            assert!(heap.shows_texture(key));
+            assert_eq!(f.used_slot_runs(), slots);
+            f.check_picture(key);
+        }
+    }
+
+    #[test]
+    fn a_hidden_copy_only_rests_after_its_last_possible_reader() {
+        let mut f = CoveredCopies::new();
+        let (key, _) = f.resting_picture();
+        let other = f.place(0x4000, 32);
+        f.title.let_rest(false);
+        let turn = |f: &mut CoveredCopies, mark, done| {
+            f.title.host.backend.work.set(Some((mark, done)));
+            for _ in 0..8 {
+                f.title.sync_serial += 1;
+                f.title.let_rest(true);
+            }
+            watch(|w| w.resting.contains_key(&key))
+        };
+        assert!(!turn(&mut f, 10, 4));
+        f.show(key);
+        f.show(other);
+        assert!(!turn(&mut f, 12, 10), "a new reader invalidates the first mark");
+        assert!(turn(&mut f, 15, 12), "later unrelated work need not finish");
+        TEST_REST.set(false);
+    }
+
+    #[test]
+    fn a_new_resource_can_read_a_resting_owner_without_a_table() {
+        let mut f = CoveredCopies::new();
+        let (key, _) = f.resting_picture();
+        let object = 0x1000;
+        f.title.texture_created(object, f.title.textures[&key].info.clone());
+        assert!(f.title.realize(object));
+        assert_eq!(f.title.owner_of(object), key);
+        assert!(f.title.host.backend.uploads.borrow()[0].3);
+        assert_eq!(f.title.uploads_of(object), 3);
+        assert!(!watch(|w| w.resting.contains_key(&key)));
+        f.title.texture_released(object);
+        TEST_REST.set(false);
+    }
+
+    #[test]
+    fn a_gpu_write_before_the_wake_keeps_its_copy() {
+        let mut f = CoveredCopies::new();
+        let (key, _) = f.resting_picture();
+        f.title.load_woken();
+        f.title.host.note_written_key_for_test(key);
+        let heap = f.show(key);
+        f.title.submit_synced(1, vec![(CoveredCopies::list(&heap), vec![])]);
+        assert!(f.title.host.backend.uploads.borrow().is_empty());
+        assert_eq!(f.title.uploads_of(key), 2);
+        TEST_REST.set(false);
+    }
 
     /// The title's CPU draws its occluders into three pictures in turns. In a still view they go cold. After a cut
     /// the work of the next frames reads the last view's without the comparison, and its own with it.

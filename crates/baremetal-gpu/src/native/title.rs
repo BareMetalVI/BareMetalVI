@@ -740,6 +740,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
     /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
     pub(super) sync_serial: u64,
+    /// Use the same switch value as the sync that put textures to rest, even on a timer pump.
+    #[cfg(target_os = "macos")]
+    pub(super) rest_active: bool,
     /// Held segments by address: a weak handle (so the address cannot be reused while listed) and
     /// the `sync_serial` they were last scanned for heap-drawn textures at and what that found (`BAREMETAL_BAKE_RESCAN_AGE`).
     /// What the last full ensure of each heap entry (heap start, index) left (`BAREMETAL_ENSURE_MEMO`).
@@ -1008,6 +1011,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_owned: Default::default(),
             barrier_mapped: Default::default(),
             sync_serial: 0,
+            #[cfg(target_os = "macos")]
+            rest_active: false,
             #[cfg(target_os = "macos")]
             ensure_memo: Default::default(),
             #[cfg(target_os = "macos")]
@@ -2060,7 +2065,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 signals.push((&**f, *v));
             }
             let began = super::hold_trace::began();
-            match host.execute_held(&q, &refs, Some(&lists), &wait_refs, &signals) {
+            let before_encode = || {
+                #[cfg(target_os = "macos")]
+                if self.rest_active {
+                    let jobs = Self::prepared_wakes(host, textures, budget, copies_of, &self.shared_by_view);
+                    if !jobs.is_empty() {
+                        for batch in super::textures::batches(jobs) {
+                            Self::apply_to(
+                                host, textures, &mut self.barrier_mapped, self.sync_serial, &mut self.hot_keys,
+                                &mut self.blank_keys, &mut self.glyph_keys, stats, &mut self.write_audit,
+                                &mut self.blank_share, budget, self.shared.len(), super::textures::prepare(&batch),
+                            );
+                        }
+                    }
+                }
+            };
+            match host.execute_prepared(&q, &refs, Some(&lists), &wait_refs, &signals, before_encode) {
                 Ok(()) => {
                     let number = host.backend.queue_commit_progress(&q).map(|(c, _)| c);
                     super::hold_trace::submitted(began, queue, number, &lists);
