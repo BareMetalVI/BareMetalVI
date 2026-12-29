@@ -41,8 +41,9 @@ impl MouseLook {
         }
     }
 
-    /// Take one title sample. Keep a brief click even if it went up before the poll.
-    pub(super) fn sample(&mut self, held: u32, sensitivity: f64) -> PadState {
+    /// Take one title sample, and the mouse's travel since the last one. Keep a brief click even if it went up
+    /// before the poll.
+    pub(super) fn sample(&mut self, held: u32, sensitivity: f64) -> (PadState, (f32, f32)) {
         let dx = std::mem::take(&mut self.dx);
         let dy = std::mem::take(&mut self.dy);
         let buttons = held | std::mem::take(&mut self.pressed);
@@ -50,14 +51,15 @@ impl MouseLook {
         let wheel = self.wheel & !self.last_wheel;
         self.wheel &= !wheel;
         self.last_wheel = wheel;
-        PadState {
+        let pad = PadState {
             buttons: wheel,
             left_trigger: f32::from(u8::from(buttons & MOUSE_LEFT != 0)),
             right_trigger: f32::from(u8::from(buttons & MOUSE_RIGHT != 0)),
             right_x: (dx * sensitivity).clamp(-1.0, 1.0) as f32,
             right_y: (-dy * sensitivity).clamp(-1.0, 1.0) as f32,
             ..PadState::default()
-        }
+        };
+        (pad, (dx as f32, dy as f32))
     }
 
     /// Discard queued edges and motion when capture ends or a physical pad takes over.
@@ -75,9 +77,9 @@ mod tests {
         let mut mouse = MouseLook::new();
         mouse.motion(2.5, -4.25);
         mouse.motion(-0.5, 1.25);
-        let pad = mouse.sample(0, 0.125);
+        let pad = mouse.sample(0, 0.125).0;
         assert_eq!((pad.right_x, pad.right_y), (0.25, 0.375));
-        assert_eq!(mouse.sample(0, 0.125), PadState::default());
+        assert_eq!(mouse.sample(0, 0.125).0, PadState::default());
     }
 
     #[test]
@@ -85,10 +87,10 @@ mod tests {
         let mut mouse = MouseLook::new();
         mouse.motion(12.0, 3.0);
         mouse.motion(-9.0, 10.0);
-        let pad = mouse.sample(0, 0.25);
+        let pad = mouse.sample(0, 0.25).0;
         assert_eq!((pad.right_x, pad.right_y), (0.75, -1.0));
         mouse.motion(-10.0, -10.0);
-        let pad = mouse.sample(0, 0.25);
+        let pad = mouse.sample(0, 0.25).0;
         assert_eq!((pad.right_x, pad.right_y), (-1.0, 1.0));
     }
 
@@ -97,16 +99,16 @@ mod tests {
         let mut mouse = MouseLook::new();
         mouse.press(MOUSE_LEFT);
         mouse.scroll(1.0);
-        let pad = mouse.sample(MOUSE_RIGHT, 0.025);
+        let pad = mouse.sample(MOUSE_RIGHT, 0.025).0;
         assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 1.0));
         assert_eq!(pad.buttons, LEFT_SHOULDER);
 
         mouse.scroll(1.0);
-        let pad = mouse.sample(MOUSE_RIGHT, 0.025);
+        let pad = mouse.sample(MOUSE_RIGHT, 0.025).0;
         assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 1.0));
         assert_eq!(pad.buttons, 0);
-        assert_eq!(mouse.sample(0, 0.025).buttons, LEFT_SHOULDER);
+        assert_eq!(mouse.sample(0, 0.025).0.buttons, LEFT_SHOULDER);
         mouse.scroll(-1.0);
-        assert_eq!(mouse.sample(0, 0.025).buttons, RIGHT_SHOULDER);
+        assert_eq!(mouse.sample(0, 0.025).0.buttons, RIGHT_SHOULDER);
     }
 }

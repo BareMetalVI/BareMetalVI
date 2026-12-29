@@ -130,8 +130,12 @@ dependencies = [
 name = "baremetal-game"
 version = "0.1.0"
 dependencies = [
+ "baremetal-core",
+ "baremetal-formats",
  "memchr",
  "miniz_oxide",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]

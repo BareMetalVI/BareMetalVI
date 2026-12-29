@@ -331,6 +331,7 @@ pub fn run(
     unsafe {
         crate::start_pool::install(image.base(), image.info().size_of_image as usize)?;
         crate::upscale_to_output::install(image.base(), image.info().size_of_image as usize)?;
+        crate::button_hints::install(image.base(), image.info().size_of_image as usize)?;
     }
     if let Some(resolution) = resolution {
         use baremetal_loader::resolution::{Patched, Site};

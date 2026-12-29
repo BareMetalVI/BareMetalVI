@@ -95,10 +95,6 @@ const NOT_SWITCHES: &[(&str, &str)] = &[
         "the launcher's word to its setup program",
     ),
     (
-        "BAREMETAL_BUTTON_HINTS",
-        "a switch of later versions: the launcher offers it to a version that lists it",
-    ),
-    (
         "BAREMETAL_KEYMAP",
         "a switch of later versions: the launcher shows the keys of a version that has it",
     ),

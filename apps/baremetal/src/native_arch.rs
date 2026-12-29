@@ -102,6 +102,7 @@ mod imp {
         let main = IMAGES.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         if main {
             crate::stream_stop::install(&unit, image)?;
+            crate::title_controls::install(&unit, image)?;
         }
         // SAFETY: the image is mapped (headers at its base) and stays mapped for the life of the process;
         // `attach_unit` checks that the unit was lifted from it.
