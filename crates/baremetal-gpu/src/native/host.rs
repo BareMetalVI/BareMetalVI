@@ -337,9 +337,9 @@ mod note_written;
 mod quick_run;
 #[cfg(target_os = "macos")]
 #[path = "slot_runs.rs"]
-mod slot_runs;
+pub(super) mod slot_runs;
 #[cfg(target_os = "macos")]
-pub(super) use slot_runs::Handed;
+pub(super) use slot_runs::{Handed, slot_plan};
 #[path = "light_views.rs"]
 mod light_views;
 pub(super) use light_views::{LightViews, NotLight};
@@ -1257,7 +1257,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             direct_pool_mru: RefCell::default(),
             direct_stamps: RefCell::default(),
             #[cfg(target_os = "macos")]
-            slots: slot_runs::SlotRuns::new(PrepMode::read(&baremetal_core::switches::SLOT_RUNS), baremetal_core::switches::SLOT_VIEWS.on()),
+            slots: slot_runs::SlotRuns::new(slot_plan::mode().0, baremetal_core::switches::SLOT_VIEWS.on()),
             #[cfg(target_os = "macos")]
             typed_once: slot_runs::TypedOnce::new(PrepMode::read(&baremetal_core::switches::TYPED_ONCE)),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),

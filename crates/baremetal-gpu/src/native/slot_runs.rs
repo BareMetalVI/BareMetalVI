@@ -34,6 +34,8 @@ mod keep_cover;
 mod let_go_again;
 #[path = "slot_copies.rs"]
 mod slot_copies;
+#[path = "slot_plan.rs"]
+pub(in crate::native) mod slot_plan;
 #[path = "slot_rounds.rs"]
 mod slot_rounds;
 #[path = "slot_threads.rs"]
@@ -273,8 +275,22 @@ impl PageWords {
     }
 }
 
+static PLANNED: AtomicUsize = AtomicUsize::new(0);
+static FALLBACK: AtomicUsize = AtomicUsize::new(0);
+static MISMATCH: AtomicUsize = AtomicUsize::new(0);
+
+pub fn log_slot_plans() {
+    let (mode, enabled) = slot_plan::mode();
+    if !enabled { return; }
+    let [planned, fallback, mismatch] = [&PLANNED, &FALLBACK, &MISMATCH].map(|n| n.load(Ordering::Relaxed));
+    let compared = if mode == PrepMode::Verify { planned } else { 0 };
+    let walked = fallback + compared;
+    let valid = planned > 0 && mismatch == 0;
+    tracing::warn!(planned, walked, fallback, compared, mismatch, valid, "slot plans");
+}
+
 /// The slots wanted of one heap, a bit each, and a bit for each word of those in use; then those words in order.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Wanted {
     slots: Vec<u64>,
     /// The slots a shader reads as typed buffers.
@@ -355,6 +371,7 @@ struct Gathered<B: GraphicsBackend> {
     /// Nearly every table is in one heap.
     last: usize,
     spare: Vec<Wanted>,
+    check: Option<Vec<(usize, usize, Option<*const Binding>)>>,
 }
 
 impl<B: DescriptorBackend> Gathered<B> {
@@ -364,7 +381,7 @@ impl<B: DescriptorBackend> Gathered<B> {
             self.last = self.heaps.iter().position(|h| Rc::ptr_eq(&h.0, heap)).unwrap_or_else(|| {
                 let mut wanted = self.spare.pop().unwrap_or_default();
                 wanted.fit(heap.count);
-                self.heaps.push((heap.clone(), host.reads_heap(heap), wanted));
+                self.heaps.push((heap.clone(), self.check.is_none() && host.reads_heap(heap), wanted));
                 self.heaps.len() - 1
             });
         }
@@ -921,6 +938,45 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.direct_pool_slots(heap).is_some_and(|e| e.1 == heap.count) && self.quick_mirrors(heap) && self.records_readable(heap)
     }
 
+    fn use_slot_plan(&self, list: &NativeList<B>, gathered: &mut Gathered<B>, picked: &mut let_go_again::Picks<B>) -> bool {
+        if list.cmds.is_empty() { return false; }
+        let Some(plan) = list.slot_plan.as_ref().filter(|p| p.fits(self, list)) else {
+            FALLBACK.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        PLANNED.fetch_add(1, Ordering::Relaxed);
+        if self.slots.mode == PrepMode::Verify {
+            if !self.plan_agrees(list, plan) {
+                MISMATCH.fetch_add(1, Ordering::Relaxed);
+                self.slot_differs(format_args!("slot plan differs from command walk"));
+            }
+            return false;
+        }
+        plan.visit(list, |heap, h| h.merge(&mut gathered.of(self, heap).2), |_, (root, b)| self.note_picks(root, b, picked));
+        true
+    }
+
+    #[cfg(test)]
+    pub(in crate::native) fn check_slot_plan(&self, list: &NativeList<B>) {
+        let plan = list.slot_plan.as_ref().unwrap();
+        assert!(plan.fits(self, list));
+        assert!(self.plan_agrees(list, plan));
+    }
+
+    // Compare before queued views or other segments can hide a missing slot. The scratch walk
+    // touches no descriptor memory and records the order of picks instead of reading them.
+    fn plan_agrees(&self, list: &NativeList<B>, plan: &slot_plan::Plan) -> bool {
+        let scratch = || Gathered { heaps: Vec::new(), last: 0, spare: Vec::new(), check: Some(Vec::new()) };
+        let (mut reference, mut candidate) = (scratch(), scratch());
+        self.walk_slots(&[list], &mut reference, None, None);
+        let mut calls = Vec::new();
+        plan.visit(list, |heap, h| h.merge(&mut candidate.of(self, heap).2), |n, (root, binding)| {
+            calls.push((n, root.as_ptr() as usize, binding.map(std::ptr::from_ref)));
+        });
+        reference.check.as_ref() == Some(&calls) && reference.heaps.len() == candidate.heaps.len()
+            && reference.heaps.iter().zip(&candidate.heaps).all(|(a, b)| Rc::ptr_eq(&a.0, &b.0) && a.2 == b.2)
+    }
+
     /// The commands then find their tables clean.
     fn read_slots(&self, lists: &[&NativeList<B>]) {
         let _slots = frame_time::stream_timer(Metric::StreamSlots);
@@ -929,7 +985,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.slots.threads.turn();
         let mut spare: Vec<_> = self.slots.wanted.take().into_iter().map(|w| w.1).collect();
         spare.iter_mut().for_each(Wanted::clear);
-        let mut gathered = Gathered { heaps: Vec::new(), last: 0, spare };
+        let mut gathered = Gathered { heaps: Vec::new(), last: 0, spare, check: None };
         self.slots.declared.borrow_mut().clear();
         self.slots.reach.borrow_mut().forget();
         if self.slots.local() != PrepMode::Off { self.clean_tables.uncovered.set(None); }
@@ -940,15 +996,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
         let mut picks = let_go_again::Picks::new();
         let mut tables = self.slots.again.begin();
+        let commands = if slot_plan::mode().1 && tables.is_none() {
+            for &list in lists {
+                if !self.use_slot_plan(list, &mut gathered, &mut picks) {
+                    self.walk_slots(&[list], &mut gathered, Some(&mut picks), None);
+                }
+            }
+            0
+        } else {
+            // COVER_AGAIN needs the individual tables of later commands.
+            if slot_plan::mode().1 { FALLBACK.fetch_add(lists.iter().filter(|l| !l.cmds.is_empty()).count(), Ordering::Relaxed); }
+            self.walk_slots(lists, &mut gathered, Some(&mut picks), tables.as_deref_mut())
+        };
+        drop(tables);
+        self.slots.again.gathered(commands);
+        self.read_gathered(lists, gathered, picks);
+    }
+
+    fn walk_slots(&self, lists: &[&NativeList<B>], gathered: &mut Gathered<B>, mut picks: Option<&mut let_go_again::Picks<B>>,
+                  mut tables: Option<&mut Vec<(u32, u32, Range<u32>)>>) -> u32 {
         let mut commands = 0;
         for (root, binding) in self.table_commands(lists) {
             commands += 1;
-            self.note_picks(root, binding, &mut picks);
+            if let Some(picks) = &mut picks {
+                self.note_picks(root, binding, picks);
+            } else if let Some(check) = &mut gathered.check && slot_plan::picks(binding) {
+                check.push((gathered.heaps.len(), root.as_ptr() as usize, binding.map(std::ptr::from_ref)));
+            }
             let typed = TypedReads::of(binding);
             for (slot, r) in root.iter().enumerate() {
                 let Some(Root::Table(heap, first)) = r else { continue };
                 let span = Self::table_span(heap, slot, *first, binding);
-                if self.slots.mode == PrepMode::Verify {
+                if self.slots.mode == PrepMode::Verify && picks.is_some() {
                     let declared = *first..*first + table_check_count(slot, binding, 0);
                     self.slots.declared.borrow_mut().push((Rc::as_ptr(heap).cast(), declared));
                 }
@@ -959,8 +1038,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if let Some(tables) = &mut tables { tables.push((commands - 1, gathered.last as u32, span.start as u32..span.end as u32)); }
             }
         }
-        drop(tables);
-        self.slots.again.gathered(commands);
+        commands
+    }
+
+    fn read_gathered(&self, lists: &[&NativeList<B>], mut gathered: Gathered<B>, picks: let_go_again::Picks<B>) {
         for (heap, slot) in &picks.slots { gathered.of(self, heap).2.add(*slot..slot + 1, TypedPromote::None); }
         let Gathered { mut heaps, spare, .. } = gathered;
         heaps.iter_mut().for_each(|h| h.2.sort());

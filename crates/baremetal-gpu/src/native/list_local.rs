@@ -22,6 +22,7 @@ use baremetal_metal::metal::Metal;
 
 use super::pipeline_trace::{self, Skip, Work};
 use super::glue::{self, MetalList, MetalTitle};
+use super::host::{DescriptorBackend, slot_plan};
 use super::list::{
     Binding, Cmd, ComputePso, NativeHeap, Root, Targets, skip_direct_dispatch, skip_direct_draw,
 };
@@ -859,6 +860,7 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
     /// another submission of the list takes the synchronous path.
     pub(super) taken: bool,
+    plans: Vec<Arc<slot_plan::Plan>>,
 }
 
 impl<B: GraphicsBackend> Default for FastState<B> {
@@ -893,6 +895,7 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             targets_marked: false,
             cmds: Vec::new(),
             taken: false,
+            plans: Vec::new(),
         }
     }
 }
@@ -1470,13 +1473,85 @@ fn ambient_sky(l: &mut MetalList) {
     l.fast.cmds.push((seg, pos, FastCmd::Ambient { role, compute: None, targets: l.fast.current_targets }));
 }
 
+/// Borrow immutable metadata under the recording lock. No title-owned reference is cloned here.
+pub(crate) fn plan_slots(this: This) {
+    if slot_plan::mode().1 {
+        let mut l = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
+        l.fast.plans = plans(&l);
+    }
+}
+
+fn plans<B: DescriptorBackend>(l: &super::title::TitleList<B>) -> Vec<Arc<slot_plan::Plan>> {
+    let fast = &l.fast;
+    let mut rest = &fast.cmds[..];
+    if !rest.windows(2).all(|w| w[0].0 <= w[1].0) { return Vec::new(); }
+    let segments = l.done.iter().map(|(list, _)| list).chain([&l.list]);
+    segments.enumerate().map(|(i, list)| {
+        let (here, later) = rest.split_at(rest.partition_point(|c| c.0 <= i));
+        rest = later;
+        // Interleave both recordings in the same order as build_segments.
+        slot_plan::build(list.cmds.len(), here.len(), |plan| {
+            let mut at = 0;
+            for (j, (_, before, cmd)) in here.iter().enumerate() {
+                let to = (*before).clamp(at, list.cmds.len());
+                for k in at..to { plan.slow(k + j, &list.cmds[k]); }
+                at = to;
+                let (roots, binding, check) = match cmd {
+                    FastCmd::Dispatch { pso, roots, .. } => {
+                        let pso = fast.compute_pipes[*pso as usize].inner.as_deref()?;
+                        (roots, pso.binding.as_ref(), false)
+                    }
+                    FastCmd::Draw { pipe, roots, targets, .. } => {
+                        let check = match fast.target_sets.get(*targets as usize) {
+                            Some(FastTargets::Resolved(t)) => t.color.is_empty() && t.depth.is_none(),
+                            Some(FastTargets::Pending(r)) => fast.raw_targets[*r as usize].color_len == 0,
+                            None => true,
+                        };
+                        let binding = match &fast.render_pipes[*pipe as usize].1 {
+                            Some(b) => Some(b.inner.as_deref()?),
+                            None => None,
+                        };
+                        (roots, binding, check)
+                    }
+                    _ => continue,
+                };
+                plan.command(at + j, binding, check);
+                for (slot, entry) in fast.root_entries[roots.range()].iter().enumerate() {
+                    if let FastRootEntry::Table(h, first) = *entry {
+                        let heap = fast.heaps[h as usize].inner.as_deref()?;
+                        plan.table(slot, heap, first, binding);
+                    }
+                }
+            }
+            for k in at..list.cmds.len() { plan.slow(k + here.len(), &list.cmds[k]); }
+            Some(())
+        })
+    }).collect::<Option<_>>().unwrap_or_default()
+}
+
+fn attach<B: GraphicsBackend>(
+    l: &super::title::TitleList<B>,
+    mut out: Vec<(super::list::NativeList<B>, Vec<super::title::Wait>)>,
+) -> Vec<(super::list::NativeList<B>, Vec<super::title::Wait>)> {
+    let plans = &l.fast.plans;
+    // Recording only appends. A wait, a late command or materialization invalidates the positions.
+    let slow = l.done.iter().map(|(list, _)| list).chain([&l.list]);
+    if plans.len() == out.len() && plans.iter().map(|p| p.fast).sum::<usize>() == l.fast.cmds.len()
+        && plans.iter().zip(slow).all(|(p, list)| p.slow == list.cmds.len()) {
+        for ((segment, _), plan) in out.iter_mut().zip(plans) {
+            segment.slot_plan = Some(plan.clone());
+        }
+    }
+    out
+}
+
 /// Builds submission segments directly from `l` under `TITLE` without mutating `l` or double-cloning.
 pub(super) fn build_segments(
     t: &mut MetalTitle,
     l: &MetalList,
 ) -> Vec<(super::list::NativeList<Metal>, Vec<super::title::Wait>)> {
     if l.fast.cmds.is_empty() {
-        return l.segments(t);
+        return attach(l, l.segments(t));
     }
     let fast = &l.fast.cmds;
     if !fast.windows(2).all(|w| w[0].0 <= w[1].0) {
@@ -1505,7 +1580,7 @@ pub(super) fn build_segments(
         out.push((segment(list, here), waits.clone()));
     }
     out.push((segment(&l.list, rest), l.waits_slice().to_vec()));
-    out
+    attach(l, out)
 }
 
 /// [`build_segments`] for commands recorded in any order of their segments.
@@ -2285,6 +2360,7 @@ pub(super) fn materialize(t: &mut MetalTitle, l: &mut MetalList) {
         }
     });
     l.fast.cmds.clear();
+    l.fast.plans.clear();
     l.fast.clear_arenas();
 }
 
@@ -4110,7 +4186,14 @@ mod tests {
             let built = glue::with_title(|t| {
                 glue::with_plain_list_inner(list, |l| {
                     assert!(l.fast.cmds.len() >= commands as usize, "recorded without the title's lock");
-                    [build_segments(t, l), merge_segments(t, l)].map(|segments| {
+                    slot_plan_tests::close(l);
+                    let built = build_segments(t, l);
+                    for (segment, _) in &built {
+                        if segment.cmds.iter().any(|c| matches!(c, Cmd::Draw { .. } | Cmd::Dispatch { .. })) {
+                            t.host.check_slot_plan(segment);
+                        }
+                    }
+                    [built, merge_segments(t, l)].map(|segments| {
                         let whole = |(s, waits): &(crate::native::list::NativeList<Metal>, Vec<Wait>)| {
                             let cmds: Vec<String> = s.cmds.iter().map(told).collect();
                             (cmds, s.notes.clone(), s.value_writes.clone(), waits.clone())
@@ -4125,5 +4208,39 @@ mod tests {
             assert!(placed == merged, "a list of {commands} commands");
             crate::list::free_for_native_test(list);
         }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::native) mod slot_plan_tests {
+    use super::*;
+    use crate::native::{list::NativeList, title::TitleList};
+
+    pub(in crate::native) fn close<B: DescriptorBackend>(l: &mut TitleList<B>) {
+        l.fast.plans = plans(l);
+    }
+
+    pub(in crate::native) fn submitted<B: GraphicsBackend>(l: &TitleList<B>, list: NativeList<B>) -> NativeList<B> {
+        let mut segments: Vec<_> = l.done.iter().map(|(s, w)| (s.snapshot(), w.clone())).collect();
+        segments.push((list, Vec::new()));
+        attach(l, segments).pop().unwrap().0
+    }
+
+    fn keep<T>(v: &Rc<T>) -> Arc<TitleOwned<T>> {
+        Arc::new(TitleOwned { inner: Some(v.clone()), retire: drop })
+    }
+
+    // Record a table and a dispatch through the local arenas between two ordinary commands.
+    pub(in crate::native) fn local_dispatch<B: GraphicsBackend>(l: &mut TitleList<B>, cmd: &Cmd<B>) {
+        let Cmd::Dispatch { root, pso, .. } = cmd else { panic!() };
+        let Some(Root::Table(heap, first)) = &root[0] else { panic!() };
+        let f = &mut l.fast;
+        f.heaps.push(keep(heap));
+        f.compute_pipes.push(keep(pso));
+        f.root_entries.push(FastRootEntry::Table(0, *first));
+        f.cmds.push((0, 1, FastCmd::Dispatch {
+            pso: 0, roots: Span { start: 0, len: 1 }, heaps: (None, None), groups: [1; 3],
+            threads: [1; 3], indirect: None, count: None, records: (0, 0),
+        }));
     }
 }

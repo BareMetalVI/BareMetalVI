@@ -3302,6 +3302,8 @@ pub struct NativeList<B: GraphicsBackend> {
     pub(super) value_writes: Vec<(u64, u8, u64)>,
     #[cfg(target_os = "macos")]
     heap_work: std::cell::Cell<Option<bool>>,
+    #[cfg(target_os = "macos")]
+    pub(super) slot_plan: Option<std::sync::Arc<super::host::slot_plan::Plan>>,
     state: State<B>,
 }
 
@@ -3320,6 +3322,8 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
             value_writes: Vec::new(),
             #[cfg(target_os = "macos")]
             heap_work: std::cell::Cell::new(None),
+            #[cfg(target_os = "macos")]
+            slot_plan: None,
             state: State {
                 compute: None,
                 graphics: None,
@@ -3575,6 +3579,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         self.state.graphics_root.clear();
         #[cfg(target_os = "macos")]
         {
+            self.slot_plan = None;
             self.state.compute_root_gen = 1;
             self.state.graphics_root_gen = 1;
             self.state.vertex_gen = 1;
@@ -3622,6 +3627,8 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// What was recorded so far as a list of its own, leaving this one empty with its state kept
     /// (the title goes on recording after a wait with the pipeline and root arguments it had set).
     pub fn cut(&mut self) -> NativeList<B> {
+        #[cfg(target_os = "macos")]
+        self.slot_plan.take();
         NativeList {
             cmds: std::mem::take(&mut self.cmds),
             notes: std::mem::take(&mut self.notes),

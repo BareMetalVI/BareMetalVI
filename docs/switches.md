@@ -306,7 +306,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SLOT_COPIES` | bool | off | only 1 | experimental | With SLOT_RUNS, views the title copied are read as a submission's slots are, most without a stamp (expires 2027-01-25) (needs `BAREMETAL_SLOT_RUNS`) |
 | `BAREMETAL_SLOT_NAMED` | bool | off | only 1 | experimental | With SLOT_VIEWS, buffers that a slot names by a view's number are written without a stamp each too (expires 2027-01-25) (needs `BAREMETAL_SLOT_VIEWS`) |
 | `BAREMETAL_SLOT_PIECES` | bool | off | only 1 | experimental | SLOT_RUNS, and what needs it, also acts with POOL_CHUNKS; SLOT_RUNS=verify compares there too (expires 2027-01-26) (needs `BAREMETAL_SLOT_RUNS`) |
-| `BAREMETAL_SLOT_RUNS` | enum | off | value | experimental | 1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15) |
+| `BAREMETAL_SLOT_RUNS` | enum | off | value | experimental | 1 merges slot reads (exp. 2027-01-15), on adds plans at Close (#1223, exp. 2027-01-12), verify compares both |
 | `BAREMETAL_SLOT_THREADS` | enum | 0 | value | experimental | With SLOT_RUNS, 2-6 threads read a submission's slots, 1: all there are; verify compares with one (exp. 2027-01-26) (needs `BAREMETAL_SLOT_RUNS`) |
 | `BAREMETAL_SLOT_VIEWS` | bool | off | only 1 | experimental | With SLOT_RUNS, cached views, empty slots and small strides are written without a stamp each too (expires 2027-01-15) (needs `BAREMETAL_SLOT_RUNS`) |
 | `BAREMETAL_SMALL_CUTS` | enum | 0 | value | experimental | 1 indexes views only where mappings change, keeps one stamp list; verify counts missed views (expires 2027-01-15) |

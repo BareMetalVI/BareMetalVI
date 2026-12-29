@@ -541,7 +541,7 @@ super::switches! {
     SLOT_PIECES: Bool = "off", Gpu, Experimental, OnlyOne,
         "SLOT_RUNS, and what needs it, also acts with POOL_CHUNKS; SLOT_RUNS=verify compares there too (expires 2027-01-26)", requires SLOT_RUNS;
     SLOT_RUNS: Enum = "off", Gpu, Experimental, Value,
-        "1 reads a submission's descriptor slots once, in merged runs; verify compares with today's scan (expires 2027-01-15)";
+        "1 merges slot reads (exp. 2027-01-15), on adds plans at Close (#1223, exp. 2027-01-12), verify compares both";
     SLOT_THREADS: Enum = "0", Gpu, Experimental, Value,
         "With SLOT_RUNS, 2-6 threads read a submission's slots, 1: all there are; verify compares with one (exp. 2027-01-26)", requires SLOT_RUNS;
     SLOT_VIEWS: Bool = "off", Gpu, Experimental, OnlyOne,

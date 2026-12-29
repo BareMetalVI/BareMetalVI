@@ -78,6 +78,8 @@ mod root_words;
 mod draw_corners;
 mod hold_trace;
 pub mod host;
+#[cfg(target_os = "macos")]
+pub use host::slot_runs::log_slot_plans;
 pub(super) mod interval_index;
 #[cfg(target_os = "macos")]
 pub(crate) use command_verify::PrepMode as GuestMode;
