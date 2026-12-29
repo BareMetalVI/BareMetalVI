@@ -18,6 +18,9 @@
 //! `scene` that is seven files, 40 MB at 1080p, a frame: `real` after the folder leaves them out.
 //!
 //! Off, it costs one read of a value made once per run; the switch is read once.
+//!
+//! The title's own screenshot call (`photo`) takes its picture here too, with or without the
+//! switch. That one is read at its present, not at the next one: the title waits for it.
 
 use super::glue::with_title;
 use baremetal_backend::resources::{Format, ResourceBackend};
@@ -85,8 +88,8 @@ fn second_neighbours(frames: &BTreeSet<u64>) -> BTreeSet<u64> {
     frames.iter().copied().filter(|n| frames.contains(&(n - 1))).collect()
 }
 
-/// Presents seen so far (only counted while the switch is on): the frame number of the present
-/// being run. One `Job::Present` runs per title present, in order, so this follows `PRESENTS`.
+/// Presents seen so far: the frame number of the present being run. One `Job::Present` runs per
+/// title present, in order, so this follows `PRESENTS`.
 static SEEN: AtomicU64 = AtomicU64::new(0);
 
 /// The interface over a picture, if the title has it on a plane of its own, or why the file is without it.
@@ -151,14 +154,20 @@ enum Prepared {
 }
 
 /// A present of title textures `keys` on title queue `queue` was handed to the title
-/// (`glue::present_now`). Dumps it at the next one if its frame is listed.
+/// (`glue::present_now`). Dumps it at the next one if its frame is listed, or answers the title's
+/// screenshot call with it.
 pub(crate) fn presented(queue: usize, keys: &[usize]) {
-    let Some(asked) = asked() else { return };
-    if let Some(pending) = PENDING.take() {
+    let asked = asked();
+    if let Some(asked) = asked
+        && let Some(pending) = PENDING.take()
+    {
         save(&asked.dir, pending);
     }
     let frame = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-    if !asked.frames.contains(&frame) {
+    let listed = asked.is_some_and(|a| a.frames.contains(&frame));
+    // A listed frame leaves the title's screenshot to the next one.
+    let photo = if listed { None } else { super::photo::claim() };
+    if !listed && photo.is_none() {
         return;
     }
     let Some(&key) = keys.first() else { return };
@@ -208,7 +217,16 @@ pub(crate) fn presented(queue: usize, keys: &[usize]) {
     };
     match prepared {
         Prepared::Dump { w, h, format, tex, over } => {
-            PENDING.set(Some((frame, w, h, format, tex, over)));
+            let pending = (frame, w, h, format, tex, over);
+            let Some(photo) = photo else {
+                PENDING.set(Some(pending));
+                return;
+            };
+            if let Some(mut read) = read(pending).filter(|r| r.finished) {
+                let rgb = read.ppm.split_off(read.ppm.len() - w * h * 3);
+                // Nobody receives it once the title's wait has ended.
+                let _ = photo.send(super::photo::Picture { width: w, height: h, rgb });
+            }
         }
         Prepared::NotFound => {
             tracing::info!(
@@ -253,7 +271,17 @@ pub(crate) fn presented(queue: usize, keys: &[usize]) {
     }
 }
 
-fn save(dir: &str, (frame, w, h, format, tex, over): Pending) {
+/// A picture read back: the PPM, whether the GPU had finished it, how long that took and what
+/// became of the interface.
+struct Read {
+    ppm: Vec<u8>,
+    finished: bool,
+    waited_ms: u64,
+    interface: String,
+}
+
+/// Waits for the GPU to finish the picture and reads it; `None` once the title's state is gone.
+fn read((frame, w, h, format, tex, over): Pending) -> Option<Read> {
     let start = std::time::Instant::now();
     let finished = loop {
         // The lock is let go between polls: other threads keep the held queues moving.
@@ -266,7 +294,7 @@ fn save(dir: &str, (frame, w, h, format, tex, over): Pending) {
         }
     };
     let waited_ms = start.elapsed().as_millis() as u64;
-    let Some((raw, top)) = with_title(|t| {
+    let (raw, top) = with_title(|t| {
         let read = |tex: &Texture| {
             let (w, h) = tex.dimensions();
             let mut raw = vec![0u8; w * h * 4];
@@ -278,9 +306,7 @@ fn save(dir: &str, (frame, w, h, format, tex, over): Pending) {
         // Drop `Rc<Texture>` under `TITLE`, matching every other clone/drop of host `Rc`s.
         drop((tex, over));
         all
-    }) else {
-        return;
-    };
+    })?;
     let mut px = ppm(w, h, format, &raw);
     let interface = match top {
         None => "in the picture".to_owned(),
@@ -292,8 +318,16 @@ fn save(dir: &str, (frame, w, h, format, tex, over): Pending) {
             format!("{format:?} {}x{}, {drawn} texels drawn", size.0, size.1)
         }
     };
+    Some(Read { ppm: px, finished, waited_ms, interface })
+}
+
+fn save(dir: &str, pending: Pending) {
+    let (frame, w, h, format, ..) = pending;
+    let Some(Read { ppm, finished, waited_ms, interface }) = read(pending) else {
+        return;
+    };
     let name = format!("present_{frame}.ppm");
-    if write(dir, &name, &px) {
+    if write(dir, &name, &ppm) {
         tracing::info!(
             present = frame,
             file = name,

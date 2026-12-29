@@ -21,6 +21,7 @@ mod read_cache;
 pub mod gameinput;
 pub mod kernel;
 pub mod rpcrt4;
+pub mod screenshot;
 pub mod speech;
 pub mod storage;
 pub mod xasync;

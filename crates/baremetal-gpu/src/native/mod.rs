@@ -66,6 +66,7 @@ pub(crate) mod hit_shading;
 pub(crate) mod rec_trace;
 #[cfg(target_os = "macos")]
 mod present_dump;
+pub mod photo;
 #[cfg(target_os = "macos")]
 mod metalfx;
 #[cfg(target_os = "macos")]
