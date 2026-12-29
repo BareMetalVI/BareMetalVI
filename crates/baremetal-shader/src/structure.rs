@@ -79,7 +79,13 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// [`Self::meet_bounded`]'s answers by question (#814). Nodes are only ever added, so an
+    /// answer stays true for the table.
+    meets: std::cell::RefCell<Map<(Vec<(Bool, bool)>, usize), bool>>,
 }
+
+/// Answers `Bools::meets` keeps before it starts again, so its memory stays bounded.
+const MEETS_KEPT: usize = 1 << 16;
 
 /// The tables below have small integer keys; SipHash dominated run time. The
 /// emitter's tables (`emit::lower`, `emit::bitcode`) use the same hasher.
@@ -146,6 +152,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            meets: Default::default(),
         }
     }
 
@@ -282,15 +289,25 @@ impl Bools {
 
     /// Like [`Self::meet`], but gives up conservatively (`true`) after at most `limit` splits.
     pub fn meet_bounded(&self, all: &[(Bool, bool)], limit: usize) -> bool {
+        let key = (all.to_vec(), limit);
+        if let Some(&known) = self.meets.borrow().get(&key) {
+            return known;
+        }
         let mut budget = limit.min(MAX_MEET);
-        self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
+        let met = self.meet_in(all.to_vec(), &mut budget, &mut Set::default());
+        let mut meets = self.meets.borrow_mut();
+        if meets.len() >= MEETS_KEPT {
+            meets.clear();
+        }
+        meets.insert(key, met);
+        met
     }
 
     /// Like [`Self::meet`], out of a `budget` of splits that many searches share: yes once it is spent.
     pub fn meet_within(&self, all: &[(Bool, bool)], budget: &mut usize) -> bool {
         let most = (*budget).min(MAX_MEET);
         let mut left = most;
-        let met = self.meet_in(all.to_vec(), &mut left, &mut HashSet::new());
+        let met = self.meet_in(all.to_vec(), &mut left, &mut Set::default());
         *budget -= most - left;
         met
     }
@@ -301,7 +318,7 @@ impl Bools {
         &self,
         mut all: Vec<(Bool, bool)>,
         budget: &mut usize,
-        refuted: &mut HashSet<Vec<(Bool, bool)>>,
+        refuted: &mut Set<Vec<(Bool, bool)>>,
     ) -> bool {
         let fails = |&(b, holds): &(Bool, bool)| b == if holds { Bool::FALSE } else { Bool::TRUE };
         if all.iter().any(fails) {
@@ -818,6 +835,25 @@ pub struct Structured {
     pub every_way: bool,
     /// Per host-wide branch, the original lane predicate and whether the vote is any or all.
     pub(crate) host_branches: Map<usize, (Bool, bool)>,
+    /// The lowering's answers about it so far.
+    pub(crate) walks: Walks,
+}
+
+/// The answers of `Lower::dead_on_edge_from`, by question (#814). They depend on the program, its
+/// structure and its resources alone, so every pass and every attempt that lowers this structure
+/// shares them: some programs take tens of passes, which ask the same questions. A copy starts
+/// with none, as it may be changed.
+#[derive(Debug, Default)]
+pub(crate) struct Walks(pub(crate) std::cell::RefCell<Map<WalkKey, bool>>);
+
+/// Block, edge, register, `bits`, spill lane; the resources (by address: they outlive the walks
+/// of a structure) and the switches a walk reads.
+pub(crate) type WalkKey = (usize, usize, Reg, bool, Option<u32>, usize, bool, bool);
+
+impl Clone for Walks {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl Structured {
@@ -1591,6 +1627,7 @@ impl<'a> Lanes<'a> {
                 .collect()
         };
         Ok(Structured {
+            walks: Walks::default(),
             masks: by_low(&self.masks),
             other: by_low(&self.other),
             highs: self
