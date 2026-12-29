@@ -68,6 +68,8 @@ mod shader_tests;
 mod split_wave_tests;
 #[path = "stale_tests.rs"]
 mod stale_tests;
+#[path = "wave_memory_race_tests.rs"]
+mod wave_memory_race_tests;
 #[path = "state_tests.rs"]
 mod state_tests;
 #[path = "stencil_view_tests.rs"]

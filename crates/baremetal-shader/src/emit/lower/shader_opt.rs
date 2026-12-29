@@ -49,6 +49,10 @@
 //!   console drops, could pass it and be written, by an atomic even outside the view
 //!   (`Lower::written_row`). Nor is one of the host's own tables read past the heap's last slot
 //!   (`Lower::table_index`).
+//! - **32768, memory in wave order**: a wave64 compute group of one console wave that the host runs
+//!   as two keeps the wave's order in memory its lanes share: a group barrier between a load and a
+//!   later store, or a store and a later load, that may reach the same memory through an address
+//!   or a view (`wave_memory.rs`). Before, one half could store before the other had loaded.
 //! - **65536, native halves in compute** (#745): `Options::native_f16` for compute programs only, so
 //!   that `BAREMETAL_SHADER_OPT_B` can compare it inside one run. A 16-bit multiply-add rounds once, as
 //!   the console's does; without the bit it rounds twice.
@@ -94,6 +98,7 @@
 //! number of operations changes. Bit 512 picks between two existing translations of the same
 //! program. Bit 1024 only adds `ForceEarlyDepthStencil`. Bit 16384 drops writes the console drops.
 //! Bit 256 only counts.
+//! Bit 32768 adds group barriers only: it gives the console's value where the halves raced.
 //! Bits 1, 4, 8, 16, 4096, 8192, 131072, 262144,
 //! 524288, 1048576, 2097152, 33554432, 67108864, 134217728 and 1073741824 keep every value. Bits
 //! 2048, 4194304, 8388608 and 16777216 do not: they change shading a little, and leave alone the
@@ -150,6 +155,8 @@ pub(super) const ALL_EARLY_ENDS: u32 = 16;
 pub(super) const SAME_STORES: u32 = 4;
 /// The bit of the barriers of our own that lose a needless fence (`bitcode/own_fences.rs`).
 pub(super) const OWN_BARRIERS: u32 = 8;
+/// The bit of the wave's order in memory its lanes share (`wave_memory.rs`).
+pub(super) const WAVE_MEMORY: u32 = 32768;
 /// The bit of the barriers on every way (`lockstep.rs`).
 const EVERY_WAY: u32 = 1073741824;
 
