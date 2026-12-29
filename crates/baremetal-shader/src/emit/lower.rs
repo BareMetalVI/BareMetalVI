@@ -54,6 +54,7 @@ mod builder;
 pub(in crate::emit) use shader_opt::{every_way, lockstep_first};
 pub use shader_opt::{check_same_lanes, count_outside};
 mod native32;
+mod wave_memory;
 #[cfg(test)]
 pub(crate) use shader_opt::{BITS as SHADER_OPT_BITS, in_both_forms};
 
@@ -473,6 +474,9 @@ fn lower_program_with(
         lower.own_barriers = bit(shader_opt::OWN_BARRIERS);
         lower.lds_bounds = options.lds_bounds;
         lower.lds_first_init = options.lds_first_init;
+        if bit(shader_opt::WAVE_MEMORY) {
+            lower.order_wave_memory();
+        }
         lower.native32 = matches!(flow, Flow::Native32);
         lower.s.short_legacy_mul = options.short_legacy_mul || bit(shader_opt::LEGACY_MUL);
         lower.shadow_occlusion = options.shadow_occlusion;
