@@ -370,6 +370,13 @@ pub(crate) fn link(mesh: &[u8], pixel: Option<&[u8]>, fit: bool) -> Result<Linke
     link_fitted(mesh, pixel, fit, linked_options(pixel)).map(Linked::from_fitted)
 }
 
+/// [`link`] for merged runs of draws, as the backend takes it.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn link_merged(mesh: &[u8], pixel: Option<&[u8]>, plain: &Linked) -> Result<baremetal_metal::gfx::MergedStages, String> {
+    let options = baremetal_shader::emit::Options { merged_draws: true, ..linked_options(pixel) };
+    merged_stages(plain, Linked::from_fitted(link_fitted(mesh, pixel, true, options)?))
+}
+
 #[cfg(target_os = "macos")]
 fn link_fitted(
     mesh: &[u8],
@@ -435,6 +442,53 @@ type LinkedMap =Mutex<HashMap<LinkKey, Arc<OnceLock<Result<Linked, String>>>>>;
 fn linked_slots() -> &'static LinkedMap {
     static SLOTS: OnceLock<LinkedMap> = OnceLock::new();
     SLOTS.get_or_init(Default::default)
+}
+
+/// `merged` as the backend takes it: what its stages read beside the draw table must be what the
+/// `plain` ones have, since a run is drawn with a plain draw's arguments.
+#[cfg(target_os = "macos")]
+pub(crate) fn merged_stages(plain: &Linked, merged: Linked) -> Result<baremetal_metal::gfx::MergedStages, String> {
+    use baremetal_backend::backend::{RootLayout, RootParam};
+    use baremetal_shader::emit::{DRAW_TABLE, HostShader, METAL_MESH_OUTPUT_BYTES, ROOT_CBV_SPACE, metal_mesh_bytes};
+    let [mesh] = &merged.passes[..] else { return Err("its outputs need passes".into()) };
+    if metal_mesh_bytes(&mesh.dxil).is_none_or(|b| b > METAL_MESH_OUTPUT_BYTES) {
+        return Err("its outputs are over Metal's limit".into());
+    }
+    let table = RootParam::Srv { register: u32::from(DRAW_TABLE), space: ROOT_CBV_SPACE };
+    let layout = |plain: &HostShader, merged: &HostShader| -> Result<Option<RootLayout>, String> {
+        let of = |s: &HostShader| crate::native::list::Binding::of(s).layout();
+        let (had, wants) = (of(plain), of(merged));
+        let Some(wants) = wants else { return Ok(had) };
+        let mut l = had.unwrap_or_default();
+        for p in wants.params.iter().filter(|p| **p != table) {
+            let there = l.params.iter().any(|h| match (h, p) {
+                (RootParam::Constants { dwords: have, .. }, RootParam::Constants { dwords, .. }) => have >= dwords,
+                _ => h == p,
+            });
+            if !there {
+                return Err(format!("it reads {p:?}, which the plain program does not"));
+            }
+        }
+        if wants.static_samplers != l.static_samplers {
+            return Err("other static samplers".into());
+        }
+        if wants.params.contains(&table) {
+            l.params.push(table);
+        }
+        l.bounds_checked |= wants.bounds_checked;
+        Ok(Some(l))
+    };
+    let pixel_layout = match (&plain.pixel, &merged.pixel) {
+        (Some(p), Some(m)) => layout(p, m)?,
+        (None, None) => None,
+        _ => return Err("another number of stages".into()),
+    };
+    Ok(baremetal_metal::gfx::MergedStages {
+        mesh: mesh.dxil.to_vec(),
+        pixel: merged.pixel.as_ref().map(|p| p.dxil.to_vec()),
+        mesh_layout: layout(&plain.passes[0], mesh)?,
+        pixel_layout,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -513,6 +567,18 @@ impl Shader {
             Ok(linked)
         })
         .clone()
+    }
+
+    /// `BAREMETAL_MERGE_DRAWS`: the pair translated for merged runs of draws, with the arguments of
+    /// `plain` ([`Self::native_linked`]) and after them the draw table's address.
+    pub(crate) fn native_merged(&self, pixel: Option<&Shader>, plain: &Linked) -> Result<baremetal_metal::gfx::MergedStages, String> {
+        let mesh = self.container_again()?;
+        let ps = pixel.map(Shader::container_again).transpose()?;
+        let options = baremetal_shader::emit::Options { merged_draws: true, ..linked_options(ps.as_deref()) };
+        let fit = crate::native::shaders::mesh_fit();
+        let settings = linked_settings(&options, fit);
+        let made = crate::linked_cache::get_or_translate(&mesh, ps.as_deref(), &settings, || link_fitted(&mesh, ps.as_deref(), fit, options))?;
+        merged_stages(plain, Linked::from_fitted(made))
     }
 
     /// Whether the translation for the native host is made (or refused) already, or in the disk
@@ -1563,6 +1629,11 @@ fn subobjects(stream: &[u8], kinds: &[u32]) -> Vec<u8> {
 #[cfg(target_os = "macos")]
 pub(crate) fn state_of(stream: &[u8]) -> Graphics {
     read_stream(stream, |_, _| None).1
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn test_shader(stage: &'static str, container: &[u8]) -> Shader {
+    Shader::new(stage, container)
 }
 
 /// A described stream for native draw-path tests, with the same creation and shader ownership

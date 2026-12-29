@@ -5705,6 +5705,7 @@ fn make_host_pipe(
         return match (graphics.as_ref(), mesh.native_linked(pixel)) {
             (Some(g), Ok(linked)) => {
                 let made = linked_pipe(t, &linked, g, &format!("mesh {}", mesh.hash));
+                merge_source(t, &made, mesh, pixel_arc.as_ref(), || linked.clone());
                 super::whole_wires::pair(t, mesh, pixel, &linked, g, &made);
                 made
             }
@@ -5779,6 +5780,7 @@ fn make_host_pipe(
                 vs_source: stages.iter().find(|s| s.0 == "vertex").expect("a vertex stage").1.clone(),
                 vs: vs.clone(),
                 ps: hosts.iter().find(|h| h.0 == "pixel").map(|h| h.1.clone()),
+                ps_source: stages.iter().find(|s| s.0 == "pixel" && integer == 0).map(|s| s.1.clone()),
                 name,
                 state: g.clone(),
                 made: Default::default(),
@@ -5798,6 +5800,22 @@ fn make_host_pipe(
             }
         },
     }
+}
+
+/// `BAREMETAL_MERGE_DRAWS`: gives a mesh pipeline the programs that its variant for merged runs of
+/// draws is made of, if one is asked for; `plain`: those it was made of itself.
+fn merge_source(
+    t: &MetalTitle,
+    made: &Pipe<Metal>,
+    mesh: &Arc<crate::pipeline::Shader>,
+    pixel: Option<&Arc<crate::pipeline::Shader>>,
+    plain: impl FnOnce() -> crate::pipeline::Linked,
+) {
+    let (true, Pipe::Render(pso, _)) = (baremetal_metal::gfx::merges(), made) else { return };
+    t.host.backend.merge_with(pso, || {
+        let (mesh, pixel, plain) = (Arc::clone(mesh), pixel.cloned(), plain());
+        Box::new(move || mesh.native_merged(pixel.as_deref(), &plain))
+    });
 }
 
 /// The pipeline of a mesh program linked to its pixel program. `name`, by the hash of its container, is
@@ -6021,6 +6039,22 @@ pub(crate) fn install_test_render_pipeline(
         let made = Pipe::Render(pso, None);
         super::list_local::forget_pipeline(key);
         super::list_local::publish_direct_pipe(t, key, &made);
+        t.pipelines.insert(key, made);
+    });
+}
+
+/// A console pipeline of these two containers under `key`, whose stages are guessed, as the title's
+/// are with `BAREMETAL_CONSOLE_PIPELINES` on.
+#[cfg(test)]
+pub(crate) fn install_test_guessed_pipeline(key: usize, vertex: &[u8], pixel: &[u8]) {
+    let stages = [("vertex", vertex), ("pixel", pixel)].map(|(stage, bytes)| (stage, Arc::new(crate::pipeline::test_shader(stage, bytes))));
+    for (_, shader) in &stages {
+        shader.native().unwrap();
+    }
+    with_title(|t| {
+        let made = make_host_pipe(t, stages.to_vec(), Some(Graphics::guess_base()), false);
+        assert!(matches!(made, Pipe::Guess(_)), "not a guessed pipeline");
+        super::list_local::forget_pipeline(key);
         t.pipelines.insert(key, made);
     });
 }
@@ -7733,6 +7767,13 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one:
     t.compile_wait = compile_wait(t);
     let put_off = t.shaders.put_off;
     let made = t.render_pipe(vs, g.ps.as_deref(), &state, &g.name);
+    if !rect && g.ps.is_some() == g.ps_source.is_some() {
+        merge_source(t, &made, &g.vs_source, g.ps_source.as_ref(), || crate::pipeline::Linked {
+            passes: vec![widened.clone().unwrap_or_else(|| g.vs.clone())],
+            pixel: g.ps.clone(),
+            fit: baremetal_shader::emit::Fitted::AsLinked,
+        });
+    }
     // Put off, it is asked for again at every draw until Metal has made it: logged once made.
     if t.shaders.put_off == put_off
         && !baremetal_metal::metal::render_compile_wait_pending()

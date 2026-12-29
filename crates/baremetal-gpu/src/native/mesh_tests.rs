@@ -2377,3 +2377,118 @@ fn a_mesh_join_of_swapped_copies_of_an_earlier_phi_preserves_value_on_metal() {
     }
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
+
+/// `BAREMETAL_MERGE_DRAWS`: runs of neighbouring mesh draws that differ only in their root constants
+/// draw the same as one by one. Each draws small triangles at its own place in its own colour, both
+/// from its constants, a group further right for each group; the draws overlap, so their order shows.
+/// Records of no groups, `(n, 0, 0)` ones and direct draws stand among them. Needs the switch in the
+/// environment (it is read once). With the pool's residency set on the queue, with the heaps' sets
+/// alone (what a Mac below 48 GB starts with) and with none.
+#[test]
+fn merged_mesh_draws_draw_what_they_do_apart() {
+    merged_draws_match_apart("pool", |m| m.with_residency_sets(true));
+}
+#[test]
+fn merged_mesh_draws_without_the_pools_set() {
+    merged_draws_match_apart("heap", Metal::with_heap_sets);
+}
+#[test]
+fn merged_mesh_draws_without_residency_sets() {
+    merged_draws_match_apart("none", |m| m.with_residency_sets(false));
+}
+
+/// A mesh and a pixel program, as containers, that draw by four root constants: size, place in x,
+/// step between groups, colour.
+pub(super) fn merge_programs() -> (Vec<u8>, Vec<u8>) {
+    let mut words = TRIANGLE.to_vec();
+    let at = words.iter().position(|&w| w == 0x7E08_0280).unwrap(); // before v_mov_b32 v4, 0
+    words.splice(at..at, [
+        0x7E28_0505, // v_readfirstlane_b32 s20, v5 (the group)
+        0x7E18_0C14, // v_cvt_f32_u32 v12, s20
+        0x1018_180A, // v_mul_f32 v12, s10, v12
+        0x1004_0408, // v_mul_f32 v2, s8, v2
+        0x1006_0608, // v_mul_f32 v3, s8, v3
+        0x0604_0409, // v_add_f32 v2, s9, v2
+        0x0604_050C, // v_add_f32 v2, v12, v2
+    ]);
+    // mrt0 = (s3, 0.5, s0, 1.0): the draw's fourth and first constant.
+    const PIXEL: &[u32] = &[
+        0x7E00_0203, // v_mov_b32 v0, s3
+        0x7E02_02F0, // v_mov_b32 v1, 0.5
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_02F2, // v_mov_b32 v3, 1.0
+        0xF800_180F, 0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let container = |stage, words: &[u32]| {
+        let mut meta = [0; 0x90];
+        meta[12..15].copy_from_slice(&[0x40, 0, 1]);
+        for n in 0..4 {
+            // A root constant in slot n, user data dword n.
+            let e = &mut meta[0x10 + 0x20 * n..][..0x20];
+            (e[0], e[4], e[21], e[22]) = (0x41, 2, n as u8, n as u8);
+        }
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        baremetal_shader::emit::graphics::container(stage, &bytes, &meta).unwrap()
+    };
+    (container(HwStage::Vs, &words), container(HwStage::Ps, PIXEL))
+}
+
+fn merged_draws_match_apart(sets: &str, with: impl FnOnce(Metal) -> Metal) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !baremetal_metal::gfx::merges() {
+        eprintln!("skipped: BAREMETAL_MERGE_DRAWS is not 1");
+        return;
+    }
+    let (ms, ps) = merge_programs();
+    let plain = crate::pipeline::link(&ms, Some(&ps), true).unwrap();
+    let Some(mut t) = super::addr_tests::title_with(with) else { return };
+    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+    let made = t.render_pipe(&plain.passes[0], plain.pixel.as_deref(), &state, "merged mesh");
+    let Pipe::Render(pso, binding) = made else { panic!("{:?}", t.shaders) };
+    let merged = crate::pipeline::link_merged(&ms, Some(&ps), &plain).unwrap();
+    t.host.backend.merge_with(&pso, || Box::new(move || Ok(merged)));
+    let pool = super::Pool::new(&t.host, 1);
+    // Groups in x of each draw, and how it asks for them: 0 directly, 1 by a record, 2 by `(n, 0, 0)`.
+    const DRAWS: [(u32, u32); 12] = [(1, 0), (2, 1), (0, 1), (3, 2), (0, 1), (0, 1), (1, 1), (2, 0), (1, 2), (0, 2), (5, 1), (0, 1)];
+    for (n, &(groups, how)) in DRAWS.iter().enumerate() {
+        let yz = if how == 2 { 0 } else { 1 };
+        pool.write(12 * n, &[groups, yz, yz]);
+    }
+    let draw = |t: &Title<Metal>, kinds: &dyn Fn(u32) -> bool| {
+        let (color, mut list) = list_into(t, &pso, binding.clone());
+        for (n, &(groups, how)) in DRAWS.iter().enumerate().filter(|(_, d)| kinds(d.1)) {
+            let x = -0.875 + 0.25 * (n % 8) as f32;
+            for (slot, v) in [0.3, x, 0.25, (n + 1) as f32 / 16.0].into_iter().enumerate() {
+                list.set_graphics_root_constants(slot, &[v.to_bits()]);
+            }
+            if how == 0 {
+                list.dispatch_mesh(groups, 1, 1).unwrap();
+            } else {
+                list.dispatch_mesh_indirect(pool.va(12 * n), None, [0; 3]).unwrap();
+            }
+        }
+        super::run(&t.host, &[&list]);
+        pixels(t, &color)
+    };
+    let all: &dyn Fn(u32) -> bool = &|_| true;
+    let direct: &dyn Fn(u32) -> bool = &|how| how == 0;
+    baremetal_metal::gfx::set_merge_draws(Some(false));
+    let apart = [draw(&t, all), draw(&t, direct)];
+    let colours: std::collections::BTreeSet<_> = apart[0].iter().collect();
+    assert!(colours.len() >= 5, "the draws one by one show too little: {colours:?}");
+    baremetal_metal::gfx::set_merge_draws(None);
+    draw(&t, all);
+    let start = std::time::Instant::now();
+    while pso.merge_ready().is_none() {
+        assert!(start.elapsed().as_secs() < 30, "the variant is not made");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(pso.merge_ready(), Some(true), "the variant was refused");
+    let before = baremetal_metal::gfx::MERGED_RUNS.load(Relaxed);
+    for _ in 0..3 {
+        assert_eq!(draw(&t, all), apart[0]);
+        assert_eq!(draw(&t, direct), apart[1]);
+    }
+    assert_eq!(baremetal_metal::gfx::MERGED_RUNS.load(Relaxed) - before, 6, "{sets}: a run a pass");
+}
