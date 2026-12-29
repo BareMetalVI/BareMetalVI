@@ -1312,6 +1312,16 @@ metrics! {
     MallocFlushUs => ("malloc_flush_us", Count),
     // `BAREMETAL_FRESH_PAGES`: the size of the guest stacks and audio heap blocks that have pages of their own now.
     FreshPagesMb => ("fresh_pages_mb", Count),
+    // The whole Mac's memory during the frame (`memory_pressure.rs`): pages compressed, decompressed, swapped in
+    // and out, and read from files; megabytes wired, in the compressor and free at its end.
+    MemCompressed => ("mem_compressed", Count),
+    MemDecompressed => ("mem_decompressed", Count),
+    MemSwappedIn => ("mem_swapped_in", Count),
+    MemSwappedOut => ("mem_swapped_out", Count),
+    MemPagedIn => ("mem_paged_in", Count),
+    MemWiredMb => ("mem_wired_mb", Count),
+    MemCompressorMb => ("mem_compressor_mb", Count),
+    MemFreeMb => ("mem_free_mb", Count),
 }
 
 impl Metric {
@@ -1485,6 +1495,8 @@ impl Metric {
                     | Self::PieceWrap | Self::PiecesWrapped
                     | Self::MallocFlushedMb | Self::MallocFlushUs
                     | Self::FreshPagesMb
+                    | Self::MemCompressed | Self::MemDecompressed | Self::MemSwappedIn | Self::MemSwappedOut | Self::MemPagedIn
+                    | Self::MemWiredMb | Self::MemCompressorMb | Self::MemFreeMb
                     | Self::ExactOrder | Self::ExactOrderLeft | Self::ExactOrderMissing | Self::ExactOrderUnseen
                     | Self::ExactOrderStale
                     | Self::ExactFences | Self::ExactFencesLeft | Self::ExactFencesMissing | Self::ExactFencesUnseen
@@ -2106,6 +2118,7 @@ pub fn report(phase: Option<Phase>) {
         return;
     }
     maximum(Metric::FreshPagesMb, baremetal_platform::mem::FRESH.load(Relaxed) as u64 >> 20);
+    crate::memory_pressure::frame();
     // Serialize the snapshots and their log lines. Interval writers use a separate mutex.
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
