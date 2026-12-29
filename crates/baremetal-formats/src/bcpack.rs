@@ -14,6 +14,9 @@
 
 use std::fmt;
 
+#[path = "bcpack_packed.rs"]
+mod packed;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -88,18 +91,24 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
+    ctrl7: [u16; 512],
+    bc6: Vec<(Bc6Ep, Bc6Ix)>,
+    bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    packed: packed::Packed,
+    #[cfg(test)]
+    raw: PlainTables,
+}
+
+struct PlainTables {
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
     rank4: [u8; 64],
     rank5: [u8; 64],
-    ctrl7: [u16; 512],
     bc1: Vec<Plain>,
     bc3: Vec<Plain>,
     bc4: Vec<Plain>,
     bc5: Vec<Plain>,
-    bc6: Vec<(Bc6Ep, Bc6Ix)>,
-    bc7: Vec<(Bc7Ep, Bc7Ix)>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -228,21 +237,26 @@ impl Tables {
                 (ep, ix)
             })
             .collect();
-        Ok(Tables {
-            freq,
-            start,
-            bucket,
-            recip,
+        let raw = PlainTables {
             rank1,
             rank3a,
             rank3c,
             rank4,
             rank5,
-            ctrl7,
             bc1,
             bc3,
             bc4,
             bc5,
+        };
+        Ok(Tables {
+            freq,
+            start,
+            bucket,
+            recip,
+            packed: packed::Packed::new(&raw),
+            #[cfg(test)]
+            raw,
+            ctrl7,
             bc6,
             bc7,
         })
@@ -253,6 +267,15 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_impl::<false>(bc, src, dst, tables)
+}
+
+fn decode_impl<const REFERENCE: bool>(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -278,10 +301,18 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     let out = dst.chunks_exact_mut(block);
     let t = tables;
     match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+        #[cfg(test)]
+        1 | 3 | 4 | 5 if REFERENCE => {
+            let t = &t.raw;
+            match bc {
+                1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+                3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+                4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+                5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+                _ => unreachable!(),
+            }
+        }
+        1 | 3 | 4 | 5 => t.packed.decode(bc, records, out),
         6 => bc6(records, out, &t.bc6),
         _ => bc7(records, out, t),
     }
@@ -495,19 +526,23 @@ fn pick<'a, T>(i: usize, r: usize, history: &'a [T], dictionary: &'a [T], zero: 
     }
 }
 
+// Scalar reconstruction for differential tests.
 /// Zigzag residual (0, -1, 1, -2, ...) modulo 2^bits.
+#[cfg(test)]
 fn zz(v: u8, bits: u32) -> u8 {
     let mask = ((1u32 << bits) - 1) as u8;
     ((v >> 1) ^ if v & 1 != 0 { mask } else { 0 }) & mask
 }
 
 /// Element widths of the plain formats' endpoints and indices.
+#[cfg(test)]
 struct Widths {
     ep: [u8; 8],
     ix: [u8; 32],
     paired: bool,
 }
 
+#[cfg(test)]
 const fn widths(ep: [u8; 8], ix3: usize, ix2: usize, paired: bool) -> Widths {
     let mut ix = [0; 32];
     let mut k = 0;
@@ -518,11 +553,16 @@ const fn widths(ep: [u8; 8], ix3: usize, ix2: usize, paired: bool) -> Widths {
     Widths { ep, ix, paired }
 }
 
+#[cfg(test)]
 const BC1: Widths = widths([5, 6, 5, 5, 6, 5, 0, 0], 0, 16, false);
+#[cfg(test)]
 const BC3: Widths = widths([5, 6, 5, 5, 6, 5, 8, 8], 16, 16, true);
+#[cfg(test)]
 const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
+#[cfg(test)]
 const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
 
+#[cfg(test)]
 fn plain<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
@@ -551,6 +591,7 @@ fn plain<'a>(
 }
 
 /// 2-bit index residuals: one symbol per 2x2 quad.
+#[cfg(test)]
 fn quads(rank: &[u8; 256], s: &[u8], ix: &mut [u8]) {
     for (q, &sym) in s.iter().enumerate() {
         let v = rank[usize::from(sym)];
@@ -562,6 +603,7 @@ fn quads(rank: &[u8; 256], s: &[u8], ix: &mut [u8]) {
 }
 
 /// 3-bit index residuals: one symbol per two pixels in raster order.
+#[cfg(test)]
 fn pairs(rank: &[u8; 64], s: &[u8], ix: &mut [u8]) {
     for (k, &sym) in s.iter().enumerate() {
         let v = rank[usize::from(sym & 63)];
@@ -570,7 +612,8 @@ fn pairs(rank: &[u8; 64], s: &[u8], ix: &mut [u8]) {
     }
 }
 
-fn bc1_residual(t: &Tables, s: &[u8]) -> Plain {
+#[cfg(test)]
+fn bc1_residual(t: &PlainTables, s: &[u8]) -> Plain {
     let mut v = Plain::default();
     for (k, bits) in [5, 6, 5, 5, 6, 5].into_iter().enumerate() {
         v.ep[k] = zz(s[2 + k], bits);
@@ -579,7 +622,8 @@ fn bc1_residual(t: &Tables, s: &[u8]) -> Plain {
     v
 }
 
-fn bc3_residual(t: &Tables, s: &[u8]) -> Plain {
+#[cfg(test)]
+fn bc3_residual(t: &PlainTables, s: &[u8]) -> Plain {
     // Colour lanes carry each channel's two endpoints together.
     let mut v = Plain {
         ep: [
@@ -599,14 +643,16 @@ fn bc3_residual(t: &Tables, s: &[u8]) -> Plain {
     v
 }
 
-fn bc4_residual(t: &Tables, s: &[u8]) -> Plain {
+#[cfg(test)]
+fn bc4_residual(t: &PlainTables, s: &[u8]) -> Plain {
     let mut v = Plain::default();
     v.ep[..2].copy_from_slice(&[zz(s[2], 8), zz(s[3], 8)]);
     pairs(&t.rank4, &s[4..12], &mut v.ix[..16]);
     v
 }
 
-fn bc5_residual(t: &Tables, s: &[u8]) -> Plain {
+#[cfg(test)]
+fn bc5_residual(t: &PlainTables, s: &[u8]) -> Plain {
     let mut v = Plain::default();
     for k in 0..4 {
         v.ep[k] = zz(s[4 + k], 8);
@@ -616,9 +662,12 @@ fn bc5_residual(t: &Tables, s: &[u8]) -> Plain {
 }
 
 /// Indices along the endpoint line -> BC1 and BC4 codes.
+#[cfg(test)]
 const BC1_CODE: [u32; 4] = [0, 2, 3, 1];
+#[cfg(test)]
 const BC4_CODE: [u64; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
 
+#[cfg(test)]
 fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
     let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
     let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
@@ -631,6 +680,7 @@ fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
 }
 
 /// BC4 half: endpoints are kept 128 below their stored value.
+#[cfg(test)]
 fn bc4_alpha(e0: u8, e1: u8, ix: &[u8], out: &mut [u8]) {
     let bits = (0..16).fold(0u64, |acc, p| {
         acc | BC4_CODE[usize::from(ix[p] & 7)] << (16 + 3 * p)
@@ -639,19 +689,23 @@ fn bc4_alpha(e0: u8, e1: u8, ix: &[u8], out: &mut [u8]) {
     out[..8].copy_from_slice(&v.to_le_bytes());
 }
 
+#[cfg(test)]
 fn bc1_pack(v: &Plain, out: &mut [u8]) {
     bc1_color(&v.ep, &v.ix, out);
 }
 
+#[cfg(test)]
 fn bc3_pack(v: &Plain, out: &mut [u8]) {
     bc4_alpha(v.ep[6], v.ep[7], &v.ix[..16], &mut out[..8]);
     bc1_color(&v.ep, &v.ix[16..], &mut out[8..]);
 }
 
+#[cfg(test)]
 fn bc4_pack(v: &Plain, out: &mut [u8]) {
     bc4_alpha(v.ep[0], v.ep[1], &v.ix, out);
 }
 
+#[cfg(test)]
 fn bc5_pack(v: &Plain, out: &mut [u8]) {
     bc4_alpha(v.ep[0], v.ep[1], &v.ix[..16], &mut out[..8]);
     bc4_alpha(v.ep[2], v.ep[3], &v.ix[16..], &mut out[8..]);
@@ -1577,6 +1631,127 @@ mod tests {
                 lanes(&t, widths, per, blocks, |_| next.next(), &mut got).unwrap();
                 assert_eq!(got, records.concat(), "{widths:?} x{per}, {blocks} blocks");
             }
+        }
+    }
+
+    type Layout = (u8, &'static [u8], usize, usize);
+
+    const PLAIN: [Layout; 4] = [
+        (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, 8),
+        (3, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, 16),
+        (4, &BC4_LANES, 1, 8),
+        (5, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, 16),
+    ];
+
+    fn populated_tables() -> Tables {
+        let mut bytes = tables();
+        // Exercise unused high bits too. The parser accepts arbitrary rank
+        // and dictionary bytes, including values wider than their fields.
+        let ranks = MODELS * BUCKETS * 2;
+        let controls = ranks + 256 + 64 + 256 + 64 + 64;
+        for (i, b) in bytes.iter_mut().enumerate().skip(ranks) {
+            if !(controls..controls + 1024).contains(&i) {
+                *b = (i.wrapping_mul(173) ^ (i >> 7)) as u8;
+            }
+        }
+        Tables::parse(&bytes).unwrap()
+    }
+
+    fn compare(bc: u8, src: &[u8], size: usize, t: &Tables) -> Result<(), Error> {
+        let mut want: Vec<u8> = (0..size).map(|k| k as u8 ^ 0xa5).collect();
+        let mut got = want.clone();
+        let result = decode_impl::<true>(bc, src, &mut want, t);
+        let actual = decode(bc, src, &mut got, t);
+        assert_eq!(actual, result, "BC{bc}, input {}, output {size}", src.len());
+        assert_eq!(got, want, "BC{bc}, input {}, output {size}", src.len());
+        actual
+    }
+
+    #[test]
+    fn packed_matches_scalar() {
+        let t = populated_tables();
+        for (bc, widths, per, block) in PLAIN {
+            for n in [1, 9, 513] {
+                let mut records = random_records(widths, per, n, false);
+                // Reference the last dictionary entry, then the previous
+                // block and finally no block. Cross two history wraps.
+                for (i, r) in records.iter_mut().take(3).enumerate() {
+                    r[..2 * per].fill(0);
+                    if i == 0 {
+                        r[per..2 * per].fill(if per == 1 { 255 } else { 15 });
+                    } else if i == 1 {
+                        r[per] = 1;
+                    }
+                }
+                let mut src = stream(&t, widths, per, &records);
+                let size = n * block;
+                compare(bc, &src, size, &t).unwrap();
+                assert!(compare(bc, &src, 0, &t).is_err());
+                assert!(compare(bc, &src, size - 1, &t).is_err());
+                assert!(compare(bc, &src[..src.len() / 2], size, &t).is_err());
+                if n == 9 {
+                    for k in 0..src.len() {
+                        let _ = compare(bc, &src[..k], size, &t);
+                        src[k] ^= 0xff;
+                        let _ = compare(bc, &src, size, &t);
+                        src[k] ^= 0xff;
+                    }
+                }
+                src.extend([0xff; 8]);
+                compare(bc, &src, size, &t).unwrap();
+            }
+        }
+        assert!(compare(2, &[], 8, &t).is_err());
+    }
+
+    #[test]
+    fn error_preserves_the_same_partial_block_stream() {
+        let t = Tables::parse(&tables()).unwrap();
+        let widths = &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        let mut records = random_records(widths, 2, 3, true);
+        records[1][30] = 1; // Unused control code in the second block.
+        let src = stream(&t, widths, 2, &records);
+        let mut got = [0xa5; 48];
+        let err = Err(Error("unused BC7 control code"));
+        assert_eq!(compare(7, &src, got.len(), &t), err);
+        assert_eq!(decode(7, &src, &mut got, &t), err);
+        assert_ne!(got[..16], [0xa5; 16]);
+        assert_eq!(got[16..], [0xa5; 32]);
+    }
+
+    /// Median output bytes per second for complete decodes. Alternate
+    /// order, excluding input generation, table setup and equality checks.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bcpack_compare_throughput() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let t = populated_tables();
+        for (bc, widths, per, block) in PLAIN {
+            let blocks = 65536 / block;
+            let records = random_records(widths, per, blocks, false);
+            let src = stream(&t, widths, per, &records);
+            let mut dst = vec![0; blocks * block];
+            compare(bc, &src, dst.len(), &t).unwrap();
+            let mut rates = [[0u64; 21]; 2];
+            for i in 0..21 {
+                for j in [i % 2, 1 - i % 2] {
+                    let start = Instant::now();
+                    if j == 0 {
+                        decode_impl::<true>(bc, black_box(&src), &mut dst, &t).unwrap();
+                    } else {
+                        decode(bc, black_box(&src), &mut dst, &t).unwrap();
+                    }
+                    black_box(&dst);
+                    rates[j][i] = (dst.len() as f64 / start.elapsed().as_secs_f64()) as u64;
+                }
+            }
+            let [old, new] = rates.map(|mut samples| {
+                samples.sort_unstable();
+                samples[samples.len() / 2]
+            });
+            println!("BC{bc} output bytes/s old={old} new={new}");
         }
     }
 
