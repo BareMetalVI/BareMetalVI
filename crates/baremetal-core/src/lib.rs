@@ -10,9 +10,11 @@
 //! * [`trace_counters`]: counters one crate keeps for another's trace.
 //! * `wait_trace`: who waits for whom, step by step (`BAREMETAL_TRACE_WAITS`).
 
+pub mod button_hints;
 pub mod config;
 pub mod fast_hash;
 pub mod logging;
+pub mod pad;
 pub mod policy;
 pub mod pretend;
 pub mod switch;

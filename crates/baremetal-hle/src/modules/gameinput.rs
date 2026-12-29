@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+use baremetal_core::button_hints;
 use baremetal_gpu::clock;
 
 // Switches for play at a few frames a second (`BAREMETAL_INPUT_LATCH`,
@@ -965,7 +966,19 @@ static LIVE_PAD: Mutex<PadState> = Mutex::new(PadState {
 
 /// Updates the live macOS controller state from a `GCExtendedGamepad` snapshot.
 pub fn set_live_pad(snapshot: ControllerSnapshot) {
-    *lock(&LIVE_PAD) = pad_from_snapshot(snapshot);
+    let pad = pad_from_snapshot(snapshot);
+    let before = std::mem::replace(&mut *lock(&LIVE_PAD), pad);
+    if pad_used(before, pad) {
+        button_hints::used(button_hints::Device::Pad);
+    }
+}
+
+/// Whether the player did something on the pad between two readings: a button newly down, or a stick or trigger
+/// past 0.3 that was not there before (a resting stick's noise is not use). For the prompts' pictures (#1243).
+fn pad_used(before: PadState, now: PadState) -> bool {
+    let axes = |p: PadState| [p.left_x, p.left_y, p.right_x, p.right_y, p.left_trigger, p.right_trigger];
+    now.buttons & !before.buttons != 0
+        || axes(now).into_iter().zip(axes(before)).any(|(a, b)| a.abs() > 0.3 && (b.abs() <= 0.3 || (a - b).abs() > 0.15))
 }
 
 /// Clears the live macOS controller state (on disconnect or window focus loss).
@@ -998,6 +1011,7 @@ static LIVE: Mutex<std::collections::BTreeSet<u8>> = Mutex::new(std::collections
 pub fn set_live_key(vk: u8, down: bool) {
     let mut live = lock(&LIVE);
     if down {
+        button_hints::used(button_hints::Device::Keys);
         live.insert(vk);
     } else {
         live.remove(&vk);
@@ -1046,6 +1060,7 @@ pub fn set_live_mouse_button(button: i64, down: bool) {
     };
     let mut mouse = lock(&LIVE_MOUSE);
     if down {
+        button_hints::used(button_hints::Device::Keys);
         mouse.raw.buttons |= bit;
         if mouse_look_on() {
             mouse.look.press(bit);
@@ -1062,6 +1077,10 @@ pub fn add_live_mouse_motion(dx: f64, dy: f64) {
     mouse.raw.y = mouse.raw.y.saturating_add(dy.round() as i64);
     if mouse_look_on() {
         mouse.look.motion(dx, dy);
+        // A bump of the desk is not use of the mouse.
+        if dx.abs() + dy.abs() >= 8.0 {
+            button_hints::used(button_hints::Device::Keys);
+        }
     }
 }
 
