@@ -37,6 +37,8 @@ pub mod metalfx_interpolate;
 #[cfg(target_os = "macos")]
 pub mod memory_owners;
 #[cfg(target_os = "macos")]
+mod memory_pressure;
+#[cfg(target_os = "macos")]
 pub mod memory_trace;
 #[cfg(target_os = "macos")]
 pub mod msc;
