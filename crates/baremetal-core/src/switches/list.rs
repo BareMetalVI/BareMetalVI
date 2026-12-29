@@ -836,6 +836,8 @@ super::switches! {
         "1: colour targets no program may write are made so that the chip compresses them without loss (expires 2027-01-26)";
     MARK_UNREADY: Bool = "off", Metal, Diagnostic, OnlyOne,
         "Entries whose texture is not resident for running work yet name one of a colour that tells why (exp. 2027-01-26)";
+    MERGE_DRAWS: Bool = "off", Metal, Experimental, OnlyOne,
+        "Neighbouring mesh draws that differ only in their user data run as one draw (#1233, expires 14 days after merge)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,

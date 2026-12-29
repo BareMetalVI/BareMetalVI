@@ -17,7 +17,7 @@
 
 use crate::frame_time::{self, Metric, Timer};
 use crate::gfx::{
-    Encoding, GATE_STRIDE, GateRecord, SubmitPool, encode_render_draws_slice, size,
+    Encoding, GATE_STRIDE, GateRecord, MERGED_KIND, SubmitPool, encode_render_draws_slice, size,
 };
 use crate::metal::{Buffer, Metal};
 use crate::resources::Draw;
@@ -635,12 +635,15 @@ pub(crate) fn encode_gates_core(
     for r in records {
         let counted = u32::from(r.count.is_some());
         let (count, at, index) = r.count.unwrap_or((r.record.0, r.record.1, 0));
-        for b in [count, r.record.0] {
+        // The kernel writes a merged run's table, which lies in its record's buffer.
+        let wrote = if r.kind == MERGED_KIND { MTLResourceUsage::Write } else { MTLResourceUsage::empty() };
+        let own = [(r.record.0, MTLResourceUsage::Read | wrote), (count, MTLResourceUsage::Read | wrote)];
+        for (b, usage) in own.into_iter().chain(r.reads.iter().map(|b| (*b, MTLResourceUsage::Read))) {
             if !(set_on_queue && b.is_resident()) {
                 on_use_resource();
                 let ptr = Retained::as_ptr(&b.buf) as *const u8 as usize;
                 if !dedup_uses || used.insert(ptr) {
-                    e.useResource_usage(ProtocolObject::from_ref(&*b.buf), MTLResourceUsage::Read);
+                    e.useResource_usage(ProtocolObject::from_ref(&*b.buf), usage);
                 }
             }
         }

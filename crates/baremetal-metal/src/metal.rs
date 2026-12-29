@@ -195,6 +195,7 @@ pub struct Metal {
     pub(crate) gate_ring: std::cell::RefCell<crate::gfx::BufferRing>,
     /// Ring-buffer suballocator for >4 KiB gate descriptor tables (`encode_gates_into`).
     pub(crate) gate_table_ring: std::cell::RefCell<crate::gfx::BufferRing>,
+    pub(crate) merge_tables: std::cell::RefCell<crate::gfx::merge_draws::Tables>,
     /// Cached rectangular-clear scratch textures keyed by `(mtl_format, next_pow2(w), next_pow2(h))`.
     pub(crate) clear_rect_scratch: std::cell::RefCell<
         baremetal_core::fast_hash::HashMap<(usize, usize, usize), crate::gfx::Texture>,
@@ -886,6 +887,7 @@ impl Metal {
             gate_table_scratch: Default::default(),
             gate_used_scratch: Default::default(),
             gate_ring: std::cell::RefCell::new(crate::gfx::BufferRing::new(gate_ring_opts, 256 * 1024)),
+            merge_tables: std::cell::RefCell::default(),
             gate_table_ring: std::cell::RefCell::new(crate::gfx::BufferRing::new(
                 MTLResourceOptions::StorageModeShared,
                 256 * 1024,

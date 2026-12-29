@@ -908,7 +908,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                         for &(bd, _) in &active[wave] {
                             if let Some(record) = bd.indirect {
                                 let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
-                                batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                                batch_records.push(GateRecord { count: bd.count, record, reads: &[], words: 3, kind: 2, pipe });
                             }
                         }
                         if !std::mem::take(&mut checked) && !batch_records.is_empty() {
@@ -1307,6 +1307,7 @@ pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> 
             DrawCall::Rects => 1,
             DrawCall::InstancedRect => 5,
             DrawCall::Mesh { groups: [0, 1, 1] } => 4,
+            DrawCall::Mesh { groups: [u32::MAX, 1, 1] } => MERGED_KIND,
             DrawCall::Mesh { .. } => 6,
             _ if d.topology == Topology::Rectangles => 3,
             _ => 0,
@@ -1316,6 +1317,7 @@ pub(super) fn collect_render_gate_records<'a>(rp: &'a RenderPass<'a, Metal>) -> 
             records.push(GateRecord {
                 count: d.count,
                 record,
+                reads: if kind == MERGED_KIND { d.resources } else { &[] },
                 words,
                 kind,
                 pipe,
