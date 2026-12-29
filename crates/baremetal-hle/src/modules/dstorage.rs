@@ -1109,7 +1109,7 @@ const PANIC_TAG: u64 = u64::MAX;
 /// at exit (#2). Plain requests are copies; packed ones are zlib, BCPack or both. `read_cpu_ms`
 /// reads sources (a plain copy is all read), `decode_cpu_ms` decompresses into destinations; both
 /// are summed over the pool's workers, which run at once, so they are not wall time.
-pub static TOTALS: Totals<5> = Totals::new(
+pub static TOTALS: Totals<6> = Totals::new(
     "dstorage totals",
     [
         "plain_bytes",
@@ -1117,6 +1117,7 @@ pub static TOTALS: Totals<5> = Totals::new(
         "decoded_bytes",
         "read_cpu_ms",
         "decode_cpu_ms",
+        "bcpack_plain_bytes",
     ],
 );
 const PLAIN_BYTES: usize = 0;
@@ -1124,6 +1125,7 @@ const PACKED_BYTES: usize = 1;
 const DECODED_BYTES: usize = 2;
 const READ_MS: usize = 3;
 const DECODE_MS: usize = 4;
+const BCPACK_PLAIN_BYTES: usize = 5;
 
 fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HRESULT> {
     #[cfg(test)]
@@ -1205,6 +1207,9 @@ fn execute(request: &Request, file_input: Option<&mut Vec<u8>>) -> Result<(), HR
     TOTALS.add_since(DECODE_MS, decoding);
     TOTALS.add(PACKED_BYTES, u64::from(request.source_size));
     TOTALS.add(DECODED_BYTES, size as u64);
+    if matches!(bc, 1 | 3 | 4 | 5) {
+        TOTALS.add(BCPACK_PLAIN_BYTES, size as u64);
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
