@@ -794,6 +794,12 @@ metrics! {
     TextureRested => ("texture_rested", Count),
     TextureWoken => ("texture_woken", Count),
     TextureWokenLate => ("texture_woken_late", Count),
+    // `BAREMETAL_SYNC_BESIDE`: textures read beside the work, the wait for them before it goes, those that changed meanwhile, and
+    // the submissions that went before their textures were uploaded (must stay 0).
+    SyncBeside => ("sync_beside", Count),
+    SyncBesideWait => ("sync_beside_wait", Ms),
+    SyncBesideChanged => ("sync_beside_changed", Count),
+    SyncBesideEarly => ("sync_beside_early", Count),
     LoadedBatches => ("loaded_batches", Count),
     LoadedBatched => ("loaded_batched", Count),
     LoadedBatchChecked => ("loaded_batch_checked", Count),
@@ -1393,6 +1399,7 @@ impl Metric {
                     | Self::TextureAtUseTogether | Self::TextureAtUseShared | Self::TextureAtUseGone
                     | Self::TextureAtUseRaced | Self::TextureAtUseMissed
                     | Self::TextureRested | Self::TextureWoken | Self::TextureWokenLate
+                    | Self::SyncBeside | Self::SyncBesideWait | Self::SyncBesideChanged | Self::SyncBesideEarly
                     | Self::LoadedBatches | Self::LoadedBatched | Self::LoadedBatchChecked | Self::LoadedBatchDiff
                     | Self::LoadedBatchTime | Self::LoadedSingleTime | Self::LoadedMirrorTime
                     | Self::GrownRemakeTime | Self::GrownMirrorTime

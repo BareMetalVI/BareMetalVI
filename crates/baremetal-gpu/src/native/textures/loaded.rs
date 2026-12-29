@@ -41,7 +41,7 @@ pub(super) fn on() -> bool {
 
 /// Whether nothing but the title's memory fills `t`. What the GPU writes is loaded before its work as without
 /// the switch ([`Title::load_before_gpu_writes`]).
-fn from_memory_alone<B: ResourceBackend>(t: &Tracked<B>) -> bool {
+pub(super) fn from_memory_alone<B: ResourceBackend>(t: &Tracked<B>) -> bool {
     !t.gpu_written
         && !t.barrier_owned
         && t.info.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED_ACCESS) == 0

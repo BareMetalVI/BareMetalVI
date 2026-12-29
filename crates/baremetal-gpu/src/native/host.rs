@@ -8397,6 +8397,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             drop(build);
             (Timer::new(Metric::Backend), t0.map(|_| std::time::Instant::now()))
         };
+        #[cfg(target_os = "macos")]
+        super::textures::beside::wait();
         let later = owned.filter(|_| self.can_submit_later(&parts, order.is_some()));
         let ((_backend, t_encode), submitted, held, parts) = if let Some(lists) = later {
             parts.prep.buffers.put_from(buffers);

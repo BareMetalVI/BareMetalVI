@@ -114,7 +114,7 @@ pub(super) struct Listed {
     written: u64,
 }
 
-fn small_linear<B: ResourceBackend>(t: &Tracked<B>) -> bool {
+pub(super) fn small_linear<B: ResourceBackend>(t: &Tracked<B>) -> bool {
     let info = &t.info;
     info.layout.desc.swizzle == Swizzle::LINEAR && info.size <= SMALL
         && !info.render_target() && info.flags & UNORDERED_ACCESS == 0 && !t.kept_from_memory()

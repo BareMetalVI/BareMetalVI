@@ -9,7 +9,8 @@
 //! probe rounds (`textures::read_probes`), which ran on the submitting thread alone.
 //!
 //! One piece of work runs at a time. [`run`] answers false when the helpers are busy with
-//! another caller's work or could not be started; the caller then does the work its own way.
+//! another caller's work or could not be started; the caller then does the work its own way. A
+//! thread that runs beside the submitting one can have helpers of its own ([`take_own`]).
 //!
 //! The work given must be a loop that takes the next item until none is left: a helper that wakes
 //! only after the calling thread has come out of it takes no part and is not waited for.
@@ -89,10 +90,21 @@ impl Pool {
     }
 }
 
-/// The helpers, started on first use; `None` if not one could start.
+thread_local! {
+    static OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From now on this thread's work goes to helpers of its own (`BAREMETAL_SYNC_BESIDE`): it runs beside the submit
+/// thread, which found the common ones busy and then read its slots alone.
+#[cfg(target_os = "macos")]
+pub(super) fn take_own() {
+    OWN.set(true);
+}
+
+/// This thread's helpers, started on first use; `None` if not one could start.
 fn pool() -> Option<&'static Pool> {
-    static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
-    *POOL.get_or_init(|| {
+    static POOLS: [OnceLock<Option<&'static Pool>>; 2] = [const { OnceLock::new() }; 2];
+    *POOLS[usize::from(OWN.get())].get_or_init(|| {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
             state: Mutex::new(State {
                 epoch: 0,
@@ -327,6 +339,19 @@ pub(super) fn spread_glyphs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread with helpers of its own finds them free while the common ones work.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_thread_with_its_own_helpers_works_beside_the_common_ones() {
+        let common = pool().unwrap().busy.lock().unwrap_or_else(|e| e.into_inner());
+        let ran = |own: bool| std::thread::spawn(move || {
+            if own { take_own(); }
+            run_on(1, &|| ())
+        }).join().unwrap();
+        assert_eq!([ran(false), ran(true)], [false, true]);
+        drop(common);
+    }
 
     /// Runs work that `helpers` helpers must join: each thread in it waits for the others.
     /// Returns the calls and the threads they came from.

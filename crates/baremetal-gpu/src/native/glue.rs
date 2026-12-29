@@ -9,6 +9,7 @@
 //! it. The GPU never waits on the lock: submissions are asynchronous, and a timer thread moves held
 //! work and fence values along.
 
+use super::textures::beside;
 use super::dispatch_how::How;
 use super::fence_access;
 use super::memory::{PoolObserver, PoolTable};
@@ -2084,6 +2085,12 @@ pub(crate) fn forget_list(this: This) {
     }
 }
 
+/// The textures that the GPU writes in the lists recorded so far.
+fn written_now(t: &MetalTitle) -> baremetal_core::fast_hash::HashSet<usize> {
+    let drew = DREW.lock().unwrap_or_else(|e| e.into_inner());
+    t.host.gpu_written_now().into_iter().chain(drew.iter().copied()).collect()
+}
+
 fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
@@ -2116,6 +2123,8 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         segments
     };
     let mut named = Default::default();
+    // Read beside the work ([`beside`]).
+    let mut along = Vec::new();
     if unlocked {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("BAREMETAL_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
@@ -2192,6 +2201,9 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
             let mut keys: baremetal_core::fast_hash::HashSet<_> = jobs.iter().map(|j| j.key).collect();
             jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
         }
+        if beside::on() {
+            (jobs, along) = with_title_kind(Metric::HoldSync, |t| t.beside(std::mem::take(&mut jobs), &written_now(t))).unwrap_or_default();
+        }
         for batch in super::textures::batches(jobs) {
             // Without the lock: the title's other threads go on recording.
             let prepare = Timer::new(Metric::SyncPrepare);
@@ -2231,6 +2243,10 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
     let mut prepared_submit = prepare_deferred_offlock();
     handoff.arm();
     with_title_draining_kind(Metric::HoldSubmit, &mut prepared_submit, |t| {
+        if !along.is_empty() {
+            let written = written_now(t);
+            t.start_beside(along, &written);
+        }
         t.show_loaded();
         let asked = {
             // Not in `show_grown`: the late loads above call it too.
@@ -2277,6 +2293,7 @@ fn submit_now(queue: This, lists: &Lists, names: Option<Prepared>) {
         let _ = t.ensure_queue(queue as usize);
         if unlocked {
             t.submit_synced(queue as usize, segments);
+            t.finish_beside();
         } else {
             t.submit(queue as usize, segments);
         }

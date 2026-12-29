@@ -46,6 +46,8 @@ pub(super) mod films;
 pub(crate) mod bake;
 #[cfg(target_os = "macos")]
 pub(super) mod blank_share;
+#[cfg(target_os = "macos")]
+pub(super) mod beside;
 pub(super) mod covered;
 pub(super) mod loaded;
 mod late_batch;
@@ -3124,7 +3126,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.load_with(keys, late_batch::Mode::Off);
     }
 
-    pub(super) fn load_with(&mut self, keys: Vec<usize>, mode: late_batch::Mode) {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    pub(super) fn load_with(&mut self, mut keys: Vec<usize>, mode: late_batch::Mode) {
+        #[cfg(target_os = "macos")]
+        beside::leave_out(&mut keys);
         for k in &keys {
             self.unloaded.remove(k);
         }
@@ -5757,7 +5762,11 @@ impl Title<baremetal_metal::metal::Metal> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn execute_sync_uploads(pending: &PendingSyncApply) {
-    let uploads = &pending.uploads;
+    upload_all(&pending.uploads);
+}
+
+#[cfg(target_os = "macos")]
+fn upload_all(uploads: &[PendingUpload]) {
     let bytes: usize = uploads.iter().flat_map(|u| &u.levels).map(|l| l.texels.len()).sum();
     sync_prepare::uploading(uploads.len(), bytes);
     // Waking the helpers costs more than a few small copies.

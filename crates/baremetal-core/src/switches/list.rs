@@ -562,6 +562,8 @@ super::switches! {
         "Logs each submission's CPU time, split into prep and encode+commit";
     SPLIT_TAPS: Enum = "off", Gpu, Experimental, Value,
         "1: the title's upscaler works on each input texel once, in a pass before; verify: counts what differs (exp. 2027-01-27)";
+    SYNC_BESIDE: Enum = "off", Gpu, Experimental, Value,
+        "1 reads a submission's changed textures while its work is put together; verify counts changes (expires 2027-01-27)";
     SYNC_NAMED_AHEAD: Bool = "off", Gpu, Experimental, OnlyOne,
         "With SYNC_NAMED_THREADS, all 6 threads scan a submission, and are woken when it begins (expires 2027-01-25)", requires SYNC_NAMED_THREADS;
     SYNC_NAMED_OFFLOCK: Enum = "off", Gpu, Experimental, Value,

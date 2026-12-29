@@ -2060,6 +2060,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 signals.push((&**f, *v));
             }
             let began = super::hold_trace::began();
+            #[cfg(target_os = "macos")]
+            super::textures::beside::check(textures);
             match host.execute_held(&q, &refs, Some(&lists), &wait_refs, &signals) {
                 Ok(()) => {
                     let number = host.backend.queue_commit_progress(&q).map(|(c, _)| c);

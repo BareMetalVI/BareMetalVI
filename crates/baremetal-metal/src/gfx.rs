@@ -1067,6 +1067,9 @@ fn root_parent_texture(
     Some(parent)
 }
 
+/// Texture uploads under way beside a submission's work, which must not go to the GPU before them.
+pub static UPLOADS_BESIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Thread-safe handle for off-lock `MTLTexture::replaceRegion` uploads.
 #[derive(Clone)]
 pub struct UploadTarget {
@@ -3496,6 +3499,9 @@ impl Metal {
     ) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
+        if UPLOADS_BESIDE.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            crate::frame_time::count(crate::frame_time::Metric::SyncBesideEarly, 1);
+        }
         self.submitting_structures(queue);
         let mut guest = self.guest.pending.take();
         let exact = self.exact.take().filter(|waits| waits.len() == work.passes.len());

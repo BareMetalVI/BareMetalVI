@@ -6274,6 +6274,64 @@ fn offlock_sync_upload_applies_levels_and_clears_in_flight() {
     assert_eq!(t.uploads_of(k2), 1);
 }
 
+/// `BAREMETAL_SYNC_BESIDE`: the work goes to the GPU only when the textures read beside it are uploaded. A first upload
+/// and a texture the submission writes do as without it, and one that changes meanwhile is read again.
+#[test]
+fn work_waits_for_the_textures_read_beside_it() {
+    use crate::native::textures::beside;
+    use baremetal_backend::backend::ComputeBackend as _;
+    use baremetal_metal::gfx::UPLOADS_BESIDE;
+    use std::sync::atomic::Ordering::Acquire;
+    let Some((mut t, pool)) = budget_title() else { return };
+    let _slow = beside::tests::slow();
+    let keys = [0, 0x8000, 0x10000].map(|at| budget_texture(&mut t, &pool, at, 0, 0x11));
+    let none = Default::default();
+    let jobs = t.jobs(keys.to_vec());
+    let (first, along) = t.beside(jobs, &none);
+    assert_eq!((first.len(), along.len()), (3, 0), "first uploads");
+    t.sync_dirty();
+    let size = t.info_of(keys[0]).unwrap().size;
+    let fill = |byte: u8| [0, 0x8000, 0x10000].iter().for_each(|&at| pool.write(at, &vec![byte; size]));
+    fill(0x22);
+    let jobs = t.jobs(keys.to_vec());
+    let written = [keys[2]].into_iter().collect();
+    let (before, along) = t.beside(jobs, &written);
+    assert_eq!((before.len(), along.len()), (1, 2), "one is written by the submission");
+    t.sync(before);
+
+    let queue = t.host.backend.create_queue().unwrap();
+    let fence = std::rc::Rc::new(t.host.backend.create_fence(0).unwrap());
+    let texel = |t: &Title<baremetal_metal::metal::Metal>, key: usize| {
+        let mut texels = vec![0u8; 16 * 16 * 4];
+        t.host.backend.read_texture(&t.textures[&key].texture, 0, 0, &mut texels, 64, 1024);
+        texels[0]
+    };
+    t.start_beside(along, &written);
+    assert_eq!(UPLOADS_BESIDE.load(Acquire), 1);
+    assert_eq!(texel(&t, keys[0]), 0x11, "the reader still sleeps");
+    t.host.execute(&queue, &[], &[], &[(&*fence, 1)]).unwrap();
+    assert_eq!(UPLOADS_BESIDE.load(Acquire), 0, "the work went before the uploads");
+    assert_eq!(keys.map(|key| texel(&t, key)), [0x22; 3]);
+    assert_eq!(keys.map(|key| t.uploads_of(key)), [1, 1, 2], "booked after the work only");
+    t.finish_beside();
+    assert_eq!(keys.map(|key| t.uploads_of(key)), [2; 3]);
+
+    // One is asked for again and one loses its hash while they are read.
+    fill(0x33);
+    let jobs = t.jobs(keys[..2].to_vec());
+    let (before, along) = t.beside(jobs, &none);
+    assert!(before.is_empty());
+    t.start_beside(along, &none);
+    beside::tests::load_again(&mut t, keys[0]);
+    assert_eq!(t.uploads_of(keys[0]), 2, "not read twice");
+    beside::tests::change(&mut t, keys[1]);
+    t.finish_beside();
+    assert_eq!([t.uploads_of(keys[0]), t.uploads_of(keys[1])], [3, 2]);
+    assert!(t.unloaded.contains(&keys[1]));
+    t.sync_dirty();
+    assert_eq!((t.uploads_of(keys[1]), texel(&t, keys[1])), (3, 0x33));
+}
+
 /// `BAREMETAL_BLANK_SHARE` with the device: two blank textures show one, and the bytes that a thread loads off the title's lock
 /// go into the texture that is made for them. The common one still holds zeros after that.
 #[test]
