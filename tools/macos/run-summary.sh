@@ -35,9 +35,30 @@ function kvnum(s, k,   p) {
   return 0
 }
 BEGIN {
+  interp_terms = split("real shown presented no_inputs no_pair skipped_pace failed", interp_keys)
   ab_terms = split("wall lock_held lock_wait timer_pump sync_probe sync_prepare safe_read mirror prep execute build enc_compute enc_render present sync_upload copy_back gpu_span", ab_keys)
   ab_unions = split("union_wall cpu_union gpu_union cpu_gpu_overlap", ab_union_keys)
   fw_terms = split("wall hold_sync pump prep_remirror", fw_keys)
+}
+# Each line counts one window. A missing counter is not a measured zero (#1164).
+function interp_block(s,   fields, n, m, i, pair, v, k) {
+  n = split(s, fields)
+  m = fields[1]
+  if (m !~ /^(Off|Check|On|Scene)$/) return
+  v["mode"] = m
+  for (i = 2; i <= n; i++) {
+    if (split(fields[i], pair, "=") != 2) return
+    if (pair[1] in v) return
+    v[pair[1]] = pair[2]
+  }
+  for (i = 1; i <= interp_terms; i++)
+    if (v[interp_keys[i]] !~ /^[0-9]+$/) return
+  if (v["presented"] + 0 != v["real"] + v["shown"]) return
+  if (!interp_blocks[m]++) interp_order[++interp_modes] = m
+  for (i = 1; i <= interp_terms; i++) {
+    k = interp_keys[i]
+    interp_total[m, k] += v[k]
+  }
 }
 function fw_stat(key, q,   a, i) { # median (q = 50) or nearest-rank percentile q of a world frame-time term
   for (i = 1; i <= fw_n; i++) a[i] = fw[key, i]
@@ -111,6 +132,8 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
   if ($0 ~ /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/) { ts = substr($0, 1, 27); t = secs(ts); if (!tset) { t0 = t; tset = 1 } tlast = t; nlines++ }
   line = $0
   isft = index(line, "frame time: wall=") # most of a long log, so each search in these lines counts
+  if (!isft && mode != "kv" && match(line, /present interpolation: mode=/))
+    interp_block(substr(line, RSTART + RLENGTH))
   if (!isft && mode != "kv" && match(line, /ab phase [0-9]+: /)) {
     abp = substr(line, RSTART + 9, RLENGTH - 11) + 0
     if (!(abp in ab_label)) ab_order[++ab_phases] = abp
@@ -448,13 +471,24 @@ function hand(s,   i, n, w, name, v, out) { # values that are paths stay out: th
   }
   return out == "" ? " none in the log" : out
 }
-function in_short(   a, i, kd, s, tail) { # tester-report.sh puts this part on top of its text
+function in_short(   a, i, kd, s, tail, m, j, k) { # tester-report.sh puts this part on top of its text
   print "-- in short (times in minutes count from the start)"
   printf "  Mac:             %s\n", (mac == "" ? "not in the log" : mac)
   printf "  commit:          %s\n", (commit == "" ? "not in the log" : commit)
   printf "  console:         %s\n", (console == "" ? "not in the log" : console)
   printf "  option:          %s\n", (option == "" ? "none" : option)
   printf "  set by hand:    %s\n", hand(byhand)
+  for (i = 1; i <= interp_modes; i++) {
+    m = interp_order[i]
+    printf "  interpolation:   %s (logged blocks=%d)", m, interp_blocks[m]
+    printf " real=%d generated (shown)=%d presented=%d\n", interp_total[m, "real"], interp_total[m, "shown"], interp_total[m, "presented"]
+    printf "  skips/failures: "
+    for (j = 4; j <= interp_terms; j++) {
+      k = interp_keys[j]
+      printf " %s=%d", k, interp_total[m, k]
+    }
+    print ""
+  }
   if (fw_n) {
     printf "  in the world:    %s min, from %s min on, %d real pictures\n", mins(fw_t1 - fw_t0), mins(fw_t0 - t0), fw_n
     printf "  picture time:    median %s ms, the slowest tenth %s ms or more\n", fw_stat("wall", 50), fw_stat("wall", 90)
@@ -726,6 +760,13 @@ baremetal: unhandled exception 0xc0000005 at image+0x1234 [0]
 @ESC@[2m2026-01-01T00:00:08.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal: dstorage totals: plain_bytes=100 packed_bytes=2000 decoded_bytes=8000 read_cpu_ms=5.5 decode_cpu_ms=20.0
 @ESC@[2m2026-01-01T00:00:08.100000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m baremetal: run totals: peak_footprint_mb=24800
 baremetal: fatal signal 11 (code 1) at address 0x7ff8deadbeef
+@ESC@[32mINFO@ESC@[0m present interpolation: mode=Scene real=64 real_fps=16.0 shown=0 presented=64 presented_fps=16.0 encodes=0 ready=0 warm_up=0 resets=0 stalls=0 cuts=0 cut_diff_max=0.000 skipped_pace=0 no_pair=0 no_inputs=64 failed=0 interp_gpu_ms=-
+present interpolation: mode=On real=64 shown=58 presented=122 skipped_pace=3 no_pair=2 no_inputs=0 failed=1
+present interpolation: mode=On real=64 shown=60 presented=124 skipped_pace=2 no_pair=1 no_inputs=0 failed=0
+present interpolation: mode=Scene real=64 shown=- presented=64 skipped_pace=0 no_pair=0 no_inputs=64 failed=0
+present interpolation: mode=Scene real=64 shown=0 presented=64 skipped_pace=0 no_pair=0 failed=0
+present interpolation: mode=Scene real=64 shown=1 presented=64 skipped_pace=0 no_pair=0 no_inputs=0 failed=0
+present interpolation: mode=Scene real=64 shown=0 shown=0 presented=64 skipped_pace=0 no_pair=0 no_inputs=64 failed=0
 baremetal_metal::frame_time: frame time: wall=999.0 prep=999.0
 @ESC@[33mWARN@ESC@[0m baremetal_gpu::native::ab: ab phase 1: BAREMETAL_PLAIN_READS=0
 baremetal_metal::frame_time: frame time: wall=800.0 ab_phase=1 ab_settled=0 prep=800.0
@@ -751,6 +792,18 @@ LOG2
   printf '%s\n' "$warm_out" | grep -q 'cached shader results:  20959 translated, 200 refused' || { echo "self-test FAIL: cached shader results"; ok=0; }
   chk 'complete clock windows 1 / 2 settled frames (1 incomplete): union_wall=50.00 cpu_union=32.00 gpu_union=24.00 cpu_gpu_overlap=9.00'
   chk 'presents/s 28.57'
+  # Only complete blocks count. Missing or malformed counters must not become zeros.
+  if [[ $(printf '%s\n' "$out" | grep -E '^  (interpolation|skips/failures):') != '  interpolation:   Scene (logged blocks=1) real=64 generated (shown)=0 presented=64
+  skips/failures:  no_inputs=64 no_pair=0 skipped_pace=0 failed=0
+  interpolation:   On (logged blocks=2) real=128 generated (shown)=118 presented=246
+  skips/failures:  no_inputs=0 no_pair=3 skipped_pace=5 failed=1' ]]; then
+    echo "self-test FAIL: interpolation counts by mode"
+    ok=0
+  fi
+  if printf '%s\n' "$warm_out" | grep -Eq '^  (interpolation|skips/failures):'; then
+    echo "self-test FAIL: interpolation summary without samples"
+    ok=0
+  fi
   chk 'compute before title:   131s (871 shaders: 864 made, 7 failed; conversions 800 hit / 64 miss, archive 790 hit / 74 miss)'
   chk 'warm-up total:          311s'
   chk 'first world frame:      +2.5s (frame 120)'
