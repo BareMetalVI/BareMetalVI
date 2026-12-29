@@ -383,7 +383,7 @@ super::switches! {
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 records binds under the title lock again instead of in the list-local path";
     LIST_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
-        "0 restores list recording under the title lock instead of the list-local path";
+        "0 locks globally, 1 or unset keeps local binds, structures adds ray builds, verify compares (#1223, exp. 2027-01-12)";
     LIST_TARGETS_LOCAL: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: sync and submit holds skip the deferred timer refresh (#167); targets and clears are recorded off TITLE always (#148)";
     LOADED_BATCH: Enum = "off", Gpu, Experimental, Value,

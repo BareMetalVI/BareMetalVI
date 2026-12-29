@@ -22,6 +22,9 @@ use baremetal_shader::emit::UserData;
 use baremetal_shader::emit::queries::{SLOT_PLACES, STRUCTURES};
 use std::rc::Rc;
 
+mod recording;
+pub use recording::{Previous, log_recording};
+
 /// Whether `BAREMETAL_METAL_RT` is on.
 pub fn on() -> bool {
     metal::on()
@@ -207,8 +210,8 @@ fn last_structures<B: DescriptorBackend>(cmds: &[Cmd<B>]) -> Option<usize> {
 /// Ahead of one of the builder's own calls on `list`: the call its structures can join. What is
 /// recorded between the two is then barriers and this call's own dispatches, and none of it writes
 /// what the call reads, so both are built in the first one's place, in fewer encoders.
-pub fn last_call(list: u64) -> Option<usize> {
-    super::glue::with_list(list as This, |_, l| last_structures(&l.list.cmds)).flatten()
+pub fn last_call(list: u64) -> Previous {
+    recording::begin(list as This)
 }
 
 fn join<B: DescriptorBackend>(cmds: &mut Vec<Cmd<B>>, after: Option<usize>, ops: Vec<StructureOp>) {
@@ -220,29 +223,29 @@ fn join<B: DescriptorBackend>(cmds: &mut Vec<Cmd<B>>, after: Option<usize>, ops:
     }
 }
 
-fn record(list: u64, after: Option<usize>, ops: Vec<StructureOp>) {
+fn record(list: u64, after: Previous, ops: Vec<StructureOp>) {
     if !ops.is_empty() {
         super::hit_shading::structure_built();
-        super::glue::with_list(list as This, |_, l| join(&mut l.list.cmds, after, ops));
+        recording::finish(list as This, after, ops);
     }
 }
 
 /// `after` is [`last_call`]'s answer here and below. After the title's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`.
-pub fn built(list: u64, after: Option<usize>, count: u32, descs: u64) {
+pub fn built(list: u64, after: Previous, count: u32, descs: u64) {
     let _read = Timer::counted(Metric::RtRead, Metric::RtCalls);
     record(list, after, builds(count, descs, BUILD_DESC));
 }
 
 /// After `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs, cpu)`: full
 /// builds from the descriptions' inputs.
-pub fn rehydrated(list: u64, after: Option<usize>, count: u32, descs: u64) {
+pub fn rehydrated(list: u64, after: Previous, count: u32, descs: u64) {
     let _read = Timer::counted(Metric::RtRead, Metric::RtCalls);
     record(list, after, builds(count, descs, REHYDRATE_DESC));
 }
 
 /// After `CopyRaytracingAccelerationStructure(list, dest, source, mode)`, whatever the mode: a
 /// clone and a compaction both name the source's structure.
-pub fn copied(list: u64, after: Option<usize>, dest: u64, source: u64) {
+pub fn copied(list: u64, after: Previous, dest: u64, source: u64) {
     let _read = Timer::counted(Metric::RtRead, Metric::RtCalls);
     record(list, after, vec![StructureOp::Copy { dest, source }]);
 }
