@@ -58,7 +58,7 @@ enum Fsr4 {
         }
         let scale = Float(switches["BAREMETAL_RENDER_SCALE"] ?? "0.6667") ?? 0
         guard scale >= 0.5, scale < 1 else { return .off("Off by itself at the scale set under Advanced") }
-        guard mac.memoryGB >= 24 else { return .off("Off by itself on Macs under 24 GB") }
+        guard mac.memoryGB >= 16 else { return .off("Off by itself on Macs under 16 GB") }
         // FSR4Mac does not open on an older one.
         guard macOS >= 26 else { return .off("Needs macOS 26 or newer") }
         guard let installed else { return .missing }
