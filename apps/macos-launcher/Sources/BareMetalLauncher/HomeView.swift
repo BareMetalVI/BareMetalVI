@@ -229,13 +229,13 @@ struct HomeView: View {
             facts
                 .padding(.top, 16)
         }
+        .shadow(color: .black.opacity(0.7), radius: 3, y: 1)
     }
 
     // MARK: - Right Floating Liquid Glass Performance Card
 
     private var performanceCard: some View {
         let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
-        let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("PERFORMANCE PROFILE")
@@ -250,11 +250,11 @@ struct HomeView: View {
                 }
             }
 
-            LazyVGrid(columns: columns, spacing: 8) {
-                ForEach(Preset.allCases) { preset in
-                    HeroPresetTile(preset: preset)
-                }
+            Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+                GridRow { HeroPresetTile(preset: .speed); HeroPresetTile(preset: .balanced) }
+                GridRow { HeroPresetTile(preset: .quality); HeroPresetTile(preset: .custom) }
             }
+            .fixedSize(horizontal: false, vertical: true)
             .disabled(model.isBusy)
 
             Hairline()
@@ -427,7 +427,6 @@ private struct HeroPresetTile: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(theme.inkSecondary)
                     .multilineTextAlignment(.leading)
-                    .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                 if !here.isEmpty && preset != .custom {
                     Text(here)
@@ -438,7 +437,7 @@ private struct HeroPresetTile: View {
                 }
             }
             .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 82, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 82, maxHeight: .infinity, alignment: .topLeading)
             .background(
                 selected ? theme.accent.opacity(0.26) : Color.white.opacity(hovering ? 0.10 : 0.05),
                 in: shape

@@ -63,6 +63,50 @@ struct GeneralView: View {
                         Spacer()
                     }
                 }
+
+                SettingsSection("Appearance", padding: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 12) {
+                            Text("Background")
+                                .font(.system(size: 13, weight: .medium))
+                            Picker("Background", selection: $settings.data.backgroundStyle) {
+                                ForEach(BackdropStyle.allCases) { style in
+                                    Text(style.title).tag(style)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .fixedSize()
+                        }
+
+                        switch settings.data.backgroundStyle {
+                        case .gradient:
+                            Text("The evening skyline that comes with the launcher.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        case .custom:
+                            PathRow(
+                                title: "Custom picture",
+                                symbol: "photo",
+                                path: settings.data.backgroundImage,
+                                placeholder: "Choose an image file for the home backdrop",
+                                choose: {
+                                    let start = settings.data.backgroundImage.map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+                                    if let url = Panels.chooseImage(message: "Choose a custom picture for the home backdrop.", start: start) {
+                                        settings.data.backgroundImage = url.path
+                                        Task { await model.loadArt() }
+                                    }
+                                },
+                                reveal: settings.data.backgroundImage.map { path in { Panels.reveal(URL(fileURLWithPath: path)) } }
+                            )
+                            if model.art.customBackgroundFailed {
+                                Label("Could not load this image file.", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                }
             }
             .padding(18)
         }

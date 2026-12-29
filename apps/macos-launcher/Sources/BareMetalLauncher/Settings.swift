@@ -33,7 +33,7 @@ enum BackdropStyle: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .gradient: "Theme gradient"
+        case .gradient: "Skyline"
         case .custom: "Custom picture"
         }
     }

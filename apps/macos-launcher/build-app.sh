@@ -43,7 +43,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 /usr/bin/strip -S -o "$app/Contents/MacOS/BareMetalLauncher" "$bin"
 # Stamp the active macOS SDK version while keeping minos 14.0 so macOS 26+ enables
 # native Liquid Glass window chrome, traffic lights, sidebar, and toolbar styling.
-sdk_ver=$(xcrun --show-sdk-version 2>/dev/null || true)
+sdk_ver=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)
 if [[ -n "$sdk_ver" ]] && xcrun --find vtool >/dev/null 2>&1; then
   xcrun vtool -set-build-version macos 14.0 "$sdk_ver" -replace \
     -output "$app/Contents/MacOS/BareMetalLauncher" \
@@ -92,7 +92,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.3.3</string>
+  <string>0.4.0</string>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
