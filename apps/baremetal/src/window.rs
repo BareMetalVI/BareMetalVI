@@ -726,6 +726,7 @@ unsafe fn note_controller(ctrl: *mut AnyObject) {
         let vendor = text(msg_send![ctrl, vendorName]);
         let category = text(msg_send![ctrl, productCategory]);
         let touchpad = !gp.is_null() && has_touchpad(gp);
+        baremetal_core::button_hints::playstation_pad(touchpad);
         tracing::info!(vendor, category, touchpad, "controller: drives the pad");
     }
 }

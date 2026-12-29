@@ -123,6 +123,8 @@ super::switches! {
         "Handle lookups take a shared lock so the title's threads read in parallel; 0 uses the exclusive lock (#824)";
     INPUT_LATCH: Bool = "off", Hle, Experimental, Value,
         "Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off";
+    BUTTON_HINTS: Enum = "xbox", Hle, Experimental, Value,
+        "#1243: prompts as auto (device used), keyboard, playstation or nintendo; xbox: the title's own (expires 2027-03-01)";
     KEYS: List = "unset", Hle, Stable, Value,
         "Scripted input: <seconds>:<key>[:<held>],... holds each key that long (0.2 s) at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
