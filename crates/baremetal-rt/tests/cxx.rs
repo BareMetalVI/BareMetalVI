@@ -85,4 +85,9 @@ fn cxx_throw_catch_rethrow_and_destructors_across_lifted_images() {
         // a frame with a destructor and no handler between the throw and the catch
         assert_eq!(log_of("a_nested", &[8]), (2008, vec![3, 103]), "round {round}");
     }
+
+    // SAFETY: the stand-in's no-argument export selects consolidation for one throw.
+    unsafe { arm64::call_win64(v.export("vc_consolidate_next").unwrap(), &[]) };
+    // Synthetic marker 900 must follow both destructors and precede the catch.
+    assert_eq!(log_of("a_dtors", &[7]), (7, vec![5, 1, 101, 105, 900, 777]));
 }

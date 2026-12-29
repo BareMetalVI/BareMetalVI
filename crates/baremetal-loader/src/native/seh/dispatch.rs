@@ -660,6 +660,16 @@ unsafe extern "C" fn unwind_ex(
             frame_ctx.gpr[RAX] = retval;
             frame_ctx.rip = target_ip as u64;
             frame_ctx.context_flags &= !CONTEXT_UNWOUND_TO_CALL;
+            // RtlRestoreContext takes the continuation from the consolidation callback.
+            // SAFETY: the caller's record is live through the unwind.
+            let (code, count, callback) = unsafe { ((*rec).code, (*rec).number_parameters, (*rec).information[0]) };
+            if code == STATUS_UNWIND_CONSOLIDATE && count != 0 && callback != 0 {
+                // SAFETY: the first parameter names a Win64 callback taking this record.
+                // A nested throw can still see the unwound frames on this callback stack.
+                frame_ctx.rip = unsafe { call_win64(callback, &[rec as u64]) };
+                // SAFETY: resume inside the live frame without pushing a return address.
+                unsafe { resume_with(&frame_ctx, 0) };
+            }
             // SAFETY: the context of a live frame of this thread's stack.
             unsafe { resume_with(&frame_ctx, ret) };
         }

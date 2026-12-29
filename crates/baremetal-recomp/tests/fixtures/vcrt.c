@@ -117,8 +117,7 @@ static void unwind_to(u64 base, const FuncInfo *fi, u64 frame, i32 state, i32 ta
   }
 }
 
-/* Entered by the unwind as a call from the catching frame, rax = &pending. */
-void catch_body(Pending *p) {
+static u64 run_catch(Pending *p) {
   CatchRec *r = &catches[n_catches++];
   r->frame = p->frame;
   r->low = p->low;
@@ -127,6 +126,12 @@ void catch_body(Pending *p) {
   copy(&r->rec, &p->rec, sizeof p->rec);
   u64 cont = ((u64 (*)(void *, u64))p->funclet)(p->object, p->frame);
   drop(r);
+  return cont;
+}
+
+/* Entered by the unwind as a call from the catching frame, rax = &pending. */
+void catch_body(Pending *p) {
+  u64 cont = run_catch(p);
   *(u64 *)(p->ctx + 0xF8) = cont; /* CONTEXT.Rip */
   RtlRestoreContext(p->ctx, 0);
 }
@@ -144,8 +149,19 @@ __asm__(
     ".seh_endproc\n");
 void catch_entry(void);
 
+#define STATUS_UNWIND_CONSOLIDATE 0x80000029u
+static ER consolidation;
+static int consolidate_next;
+X void vc_consolidate_next(void) { consolidate_next = 1; }
+
+static u64 consolidate(ER *rec) {
+  /* Synthetic log marker for receiving the original record after cleanup. */
+  vc_log(rec == &consolidation ? 900 : -900);
+  return run_catch(&pending);
+}
+
 X int __CxxFrameHandler3(ER *rec, u64 frame, void *ctx, DC *dc) {
-  if (rec->code != CODE_CXX) return 1; /* ExceptionContinueSearch */
+  if (rec->code != CODE_CXX && rec != &consolidation) return 1; /* ExceptionContinueSearch */
   u64 base = dc->image_base;
   const FuncInfo *fi = (const FuncInfo *)(base + *(u32 *)dc->handler_data);
   u32 begin = dc->entry->begin;
@@ -209,7 +225,16 @@ X int __CxxFrameHandler3(ER *rec, u64 frame, void *ctx, DC *dc) {
       pending.low = tb->low;
       pending.high = tb->high;
       pending.catch_high = tb->catch_high;
-      RtlUnwindEx((void *)frame, (void *)catch_entry, &pending.rec, &pending, pending.ctx, dc->history);
+      ER *unwind = &pending.rec;
+      if (consolidate_next) {
+        consolidate_next = 0;
+        consolidation.code = STATUS_UNWIND_CONSOLIDATE;
+        consolidation.flags = 0;
+        consolidation.n = 1;
+        consolidation.info[0] = (u64)consolidate;
+        unwind = &consolidation;
+      }
+      RtlUnwindEx((void *)frame, (void *)catch_entry, unwind, &pending, pending.ctx, dc->history);
       return 1;
     }
   }
