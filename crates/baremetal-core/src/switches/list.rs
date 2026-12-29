@@ -380,6 +380,8 @@ super::switches! {
         "0: lamps' shadow maps lose still shadows in arrays, and lighting misses what is drawn on top (#1154, exp. 2027-01-27)";
     LIGHT_LAYERS: Bool = "off", Gpu, Experimental, Number,
         "Each light of a light volume pass is drawn into a layer of its own, so that the GPU overlaps them (expires 2027-01-25)";
+    LIGHT_SAMPLES: Int = "4", Gpu, Experimental, Value,
+        "16, 64 or 256 sample points a tile in light volume passes, 4 a pass; else Metal's 4 (expires 2027-01-12)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 records binds under the title lock again instead of in the list-local path";
     LIST_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,

@@ -45,6 +45,8 @@ mod marks;
 pub use marks::{Why, because};
 mod pack;
 pub use pack::{holds_packed, pack_textures, unpack_texture};
+mod light_samples;
+pub use light_samples::set_light_samples;
 mod parallel_submit;
 pub(crate) mod rec;
 pub use rec::{encode_dispatches::set_encode_dispatches, encode_draws::set_encode_draws, encode_let_go::set_encode_let_go, encode_passes::set_encode_passes, encode_submission::set_encode_submission, hold_encode_thread, set_encode_thread, wait_handed_off};
@@ -6504,7 +6506,25 @@ impl Metal {
         self.encode_blit(cb, &copies, order)
     }
 
+    /// [`Self::encode_render_once`], or for a pass without targets once for each set of sample
+    /// positions `BAREMETAL_LIGHT_SAMPLES` asks for (`light_samples.rs`).
     fn encode_render(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        rp: &RenderPass<'_, Metal>,
+        reader: Option<&std::sync::Arc<()>>,
+        set_on_queue: bool,
+        order: Ordering<'_>,
+        attached_heaps: &mut Vec<*const Heap>,
+    ) -> Result<(), String> {
+        for phase in light_samples::phases(rp.color.is_empty() && rp.depth.is_none()) {
+            let _phase = light_samples::enter(phase);
+            self.encode_render_once(cb, rp, reader, set_on_queue, order, attached_heaps)?;
+        }
+        Ok(())
+    }
+
+    fn encode_render_once(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         rp: &RenderPass<'_, Metal>,

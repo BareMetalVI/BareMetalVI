@@ -581,7 +581,10 @@ pub(super) fn encode_pass_worker(
         }
         Pass::Render(rp) => {
             let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-            encode_render_worker(shared, ctx, cb, rp, order)
+            light_samples::phases(rp.color.is_empty() && rp.depth.is_none()).try_for_each(|phase| {
+                let _phase = light_samples::enter(phase);
+                encode_render_worker(shared, ctx, cb, rp, order)
+            })
         }
         Pass::Blit(ops) => {
             let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -1177,6 +1180,7 @@ pub(super) fn prepare_render_pass_desc(
     desc.setRenderTargetHeight(rt_size.1);
     if targetless {
         desc.setDefaultRasterSampleCount(targetless_samples(dev));
+        light_samples::apply(&desc);
         let layers = rp.draws.iter().map(|d| match d.call {
             DrawCall::Arrays { instance_count, .. } | DrawCall::Indexed { instance_count, .. } => {
                 (d.pipeline.raster.layer_step * instance_count) as usize
