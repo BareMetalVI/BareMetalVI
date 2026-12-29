@@ -312,7 +312,7 @@ pub use heap_access::{StageHeapAccess, classify_heap_access};
 pub use lower::{check_same_lanes, count_outside};
 pub use sampler::StaticSampler;
 pub use shader::{
-    ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
+    ATOMIC_LOCKS, ATOMIC_LOCKS_AT, DRAW_SEMANTIC, DRAW_TABLE, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
     OUTSIDE_AT, OUTSIDE_SLOTS, ROOT_CBV_SPACE, SAMPLER_SPACE, SAMPLER_WORDS_REG, USER_DATA_SPACE,
     VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS, VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED,
     VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES, VIEW_WRITES_BYTES,
@@ -766,11 +766,22 @@ pub struct Options {
     /// companion sampler-words table (`t`[`SAMPLER_WORDS_REG`] in [`MEMORY_SPACE`], #11).
     /// On by default; hosts without the table set it `false`.
     pub sampler_words: bool,
+    /// A mesh program and its pixel program for a run of up to 128 mesh draws that run as one
+    /// (Apple7 and Apple8 take about 4 us of GPU time for every mesh draw, whatever is in it). The
+    /// program finds its draw in the draw table, root SRV `t`[`DRAW_TABLE`] in [`ROOT_CBV_SPACE`],
+    /// by a binary search of seven steps, and reads its user data there instead of from `b0`. The
+    /// table, in dwords: 0 the draws, 1 and 2 the mesh program's user-data stride and first dword, 3
+    /// and 4 the pixel program's, from 8 each draw's first thread group in the merged grid and then
+    /// the grid's end. The mesh program passes its draw to the pixel program in a per-primitive
+    /// element ([`DRAW_SEMANTIC`]). Grids are in x alone, as every draw's is. After ZverDVD's
+    /// `merged_draws` (Animacustoms/ZverDVD_M1_Max).
+    pub merged_draws: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
+            merged_draws: false,
             volume_uav_range: false,
             lds_bounds: false,
             lds_first_init: false,
