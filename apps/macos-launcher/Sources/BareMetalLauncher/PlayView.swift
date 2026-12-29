@@ -66,14 +66,6 @@ struct GeneralView: View {
 
                 SettingsSection("Appearance", padding: 12) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Theme")
-                            .font(.system(size: 13, weight: .medium))
-                        ThemeSwatchPicker(selection: $settings.data.theme)
-                    }
-
-                    Hairline()
-
-                    VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 12) {
                             Text("Background")
                                 .font(.system(size: 13, weight: .medium))
@@ -89,7 +81,7 @@ struct GeneralView: View {
 
                         switch settings.data.backgroundStyle {
                         case .gradient:
-                            Text("Uses the active theme's vertical gradient.")
+                            Text("The evening skyline that comes with the launcher.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         case .custom:
@@ -151,89 +143,6 @@ struct GeneralView: View {
         guard let start else { return "–" }
         let seconds = max(0, Int(end.timeIntervalSince(start)))
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
-    }
-}
-
-struct ThemeSwatchPicker: View {
-    @Binding var selection: String
-
-    var body: some View {
-        let currentID = Theme.named(selection).id
-        HStack(spacing: 10) {
-            ForEach(Theme.all) { option in
-                ThemeSwatch(option: option, selected: currentID == option.id) {
-                    selection = option.id
-                }
-            }
-        }
-    }
-}
-
-private struct ThemeSwatch: View {
-    @Environment(\.colorScheme) private var colorScheme
-    var option: Theme
-    var selected: Bool
-    var action: () -> Void
-
-    var body: some View {
-        let isDark = colorScheme == .dark
-        let cardShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-        let cardFill: Color = selected
-            ? option.accent.opacity(isDark ? 0.14 : 0.08)
-            : (isDark ? Color.white.opacity(0.03) : Color.black.opacity(0.02))
-        let borderColor: Color = selected
-            ? (isDark ? option.accentSoft.opacity(0.65) : option.accent.opacity(0.65))
-            : (isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.08))
-        let checkColor: Color = isDark ? option.accentSoft : option.accent
-
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 8) {
-                preview
-                HStack(spacing: 6) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(option.name)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        Text(option.subtitle)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    if selected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(checkColor)
-                    }
-                }
-            }
-            .padding(9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(cardFill, in: cardShape)
-            .overlay(cardShape.strokeBorder(borderColor, lineWidth: selected ? 1.5 : 1))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var preview: some View {
-        let swatchShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-        let gradient = LinearGradient(colors: option.swatchStops, startPoint: .top, endPoint: .bottom)
-        return ZStack(alignment: .bottomLeading) {
-            swatchShape
-                .fill(gradient)
-                .frame(height: 36)
-            HStack(spacing: 5) {
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(option.playTop)
-                    .frame(width: 24, height: 8)
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(Color.white.opacity(0.24))
-                    .frame(width: 14, height: 8)
-            }
-            .padding(8)
-        }
-        .overlay(swatchShape.strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
     }
 }
 

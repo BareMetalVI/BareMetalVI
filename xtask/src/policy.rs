@@ -69,6 +69,14 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "apps/macos-launcher/baremetal.icon/Assets/baremetal.png",
         "original BareMetalVI app icon artwork (anvil + hammer + VI)",
     ),
+    (
+        "apps/macos-launcher/Sources/BareMetalLauncher/Resources/baremetal-logo.png",
+        "original BareMetalVI launcher wordmark emblem",
+    ),
+    (
+        "apps/macos-launcher/Sources/BareMetalLauncher/Resources/dusk-hero.jpg",
+        "original BareMetalVI launcher twilight skyline backdrop",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.
