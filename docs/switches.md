@@ -228,7 +228,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_LAMP_SHADOWS` | bool | on | unless 0 | kill switch | 0: lamps' shadow maps lose still shadows in arrays, and lighting misses what is drawn on top (#1154, exp. 2027-01-27) |
 | `BAREMETAL_LIGHT_LAYERS` | bool | off | number | experimental | Each light of a light volume pass is drawn into a layer of its own, so that the GPU overlaps them (expires 2027-01-25) |
 | `BAREMETAL_LIST_BINDS_LOCAL` | bool | on | unless 0 | kill switch | 0 records binds under the title lock again instead of in the list-local path |
-| `BAREMETAL_LIST_LOCAL` | bool | on | unless 0 | kill switch | 0 restores list recording under the title lock instead of the list-local path |
+| `BAREMETAL_LIST_LOCAL` | bool | on | unless 0 | kill switch | 0 locks globally, 1 or unset keeps local binds, structures adds ray builds, verify compares (#1223, exp. 2027-01-12) |
 | `BAREMETAL_LIST_TARGETS_LOCAL` | bool | off | only 1 | experimental | 1: sync and submit holds skip the deferred timer refresh (#167); targets and clears are recorded off TITLE always (#148) |
 | `BAREMETAL_LOADED_BATCH` | enum | off | value | experimental | 1: late pool uploads share a Metal wait; verify compares pixels with individual uploads (#23, expires 2027-01-10) (needs `BAREMETAL_LOADED_ENTRIES`) |
 | `BAREMETAL_LOADED_ENTRIES` | bool | off | number | experimental | A table entry keeps what it shows until the placed texture it names next has its contents |

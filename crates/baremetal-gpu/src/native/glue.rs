@@ -1870,6 +1870,11 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
         .as_ref()
 }
 
+/// Whether submissions already take whole recordings. Never starts the worker.
+pub(super) fn submit_worker_exists() -> bool {
+    production() && matches!(SUBMIT_WORKER.get(), Some(Some(_)))
+}
+
 fn enqueue(w: &Fifo<Queued>, job: Job) {
     let timer = Timer::new(Metric::SubmitEnqueue);
     let presenter = PRESENTS_HERE.get().then(|| Timer::new(Metric::SubmitEnqueuePresenter));
