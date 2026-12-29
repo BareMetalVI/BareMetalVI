@@ -38,6 +38,7 @@ const READ_WRITE: i32 = 3;
 /// # Safety
 /// The pages are the caller's.
 unsafe fn set(at: usize, len: usize, prot: i32) -> bool {
+    let _change = crate::changes::in_handler(at, len);
     // SAFETY: forwarded from the caller.
     unsafe { mprotect(at as *mut _, len, prot) == 0 }
 }
@@ -266,6 +267,7 @@ pub fn on_write_fault(addr: usize, rip: usize) -> bool {
 /// publishes them, then makes their pages read-only. Pages no range covers any more are made
 /// writable again; an empty list ends the watch.
 pub fn watch(ranges: &[(usize, usize)]) {
+    crate::changes::film_look();
     static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let page = crate::mem::page_size();

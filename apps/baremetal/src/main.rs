@@ -208,6 +208,7 @@ fn save_pipelines_before_exit() {
 /// totals and the largest footprint the process had (the kernel's maximum, not a sample).
 #[cfg(target_os = "macos")]
 fn log_run_totals() {
+    baremetal_gpu::native::log_film_probes();
     if !baremetal_core::trace_counters::totals_on() {
         return;
     }

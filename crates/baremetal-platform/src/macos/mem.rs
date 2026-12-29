@@ -213,6 +213,7 @@ pub unsafe fn reserve(at: Option<usize>, len: usize) -> io::Result<*mut u8> {
         unsafe { mach_vm_deallocate(task(), addr, len as u64) };
         return Err(e);
     }
+    crate::changes::reserve(addr as usize, len);
     Ok(addr as *mut u8)
 }
 
@@ -297,6 +298,7 @@ pub unsafe fn commit(addr: *mut u8, len: usize, prot: Protect) -> io::Result<()>
 /// The range must be mapped and owned by the caller.
 pub unsafe fn protect(addr: *mut u8, len: usize, prot: Protect) -> io::Result<Protect> {
     let old = query(addr as usize).map_or(Protect::NO_ACCESS, |r| r.protect);
+    let _change = crate::changes::change(addr as usize, len);
     // The maximum protection is left alone: it only ever shrinks.
     // SAFETY: forwarded from the caller.
     check("mach_vm_protect", unsafe {
@@ -311,6 +313,7 @@ pub unsafe fn protect(addr: *mut u8, len: usize, prot: Protect) -> io::Result<Pr
 /// The range must lie in a reservation of the caller.
 pub unsafe fn decommit(addr: *mut u8, len: usize) -> io::Result<()> {
     refuse_foreign("a decommit", addr as usize, len)?;
+    let _change = crate::changes::change(addr as usize, len);
     let mut at = addr as u64;
     // SAFETY: replaces the caller's own pages with fresh no-access ones.
     check("mach_vm_allocate", unsafe {
@@ -334,6 +337,7 @@ pub unsafe fn decommit(addr: *mut u8, len: usize) -> io::Result<()> {
 /// The range must be the caller's, and not used afterwards.
 pub unsafe fn release(addr: *mut u8, len: usize) -> io::Result<()> {
     refuse_foreign("a release", addr as usize, len)?;
+    let _change = crate::changes::release(addr as usize, len);
     // SAFETY: forwarded from the caller.
     check("mach_vm_deallocate", unsafe {
         mach_vm_deallocate(task(), addr as u64, len as u64)
@@ -650,6 +654,7 @@ impl PagePool {
         };
         if let Some(at) = at {
             refuse_foreign("a mapping over", at, len)?;
+            let _change = crate::changes::change(at, len);
             return try_map(at as u64, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, 0);
         }
         // A mapping of our own goes above 4 GiB, which the kernel does not

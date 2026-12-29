@@ -200,7 +200,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_FAST_HASH` | enum | 1 | value | experimental | 1 uses multiply hashing for hot GPU cache and residency lookup keys (#537, expires 2026-12-16) |
 | `BAREMETAL_FENCE_OFFLOCK` | bool | off | only 1 | experimental | Poll, wait and signal idle fences without the title lock (#1023, expires 2026-12-31) |
 | `BAREMETAL_FILMS_EACH_SUBMISSION` | bool | off | number | experimental | Each submission looks at all movie planes before its work: no movie shows green or old bytes (exp. 2027-01-27) |
-| `BAREMETAL_FILMS_FAST_LOOK` | enum | off | value | experimental | 1 batches movie plane samples under one pool lock, verify checks against the original probes (exp. 2027-01-10) (needs `BAREMETAL_FILMS_EACH_SUBMISSION`) |
+| `BAREMETAL_FILMS_FAST_LOOK` | enum | off | value | experimental | 1 batches movie samples, verify checks them, on caches misses too, verify-on checks both (#1223, exp. 2027-01-10) (needs `BAREMETAL_FILMS_EACH_SUBMISSION`) |
 | `BAREMETAL_FIRST_DRIVE` | int | unset | value | experimental | First start: all programs of the player's copy are made before the title, by &lt;n&gt; threads (1: what fits; exp. 2027-01-26) (needs `BAREMETAL_COMPUTE_AHEAD`) |
 | `BAREMETAL_FOLLOW_CHANGED` | bool | on | unless 0 | kill switch | 0 re-tests every heap view over title memory, not only views over ranges the pool table changed |
 | `BAREMETAL_FOLLOW_POOL_VIEWS` | bool | on | unless 0 | kill switch | 0 stops following heap buffer views of a pool run when the title maps other pool pages under them |
