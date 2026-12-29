@@ -95,6 +95,7 @@ pub(super) struct SlotRuns<F> {
     raced: Cell<u64>,
     /// `verify`: slots the title wrote between the two scans, where these differ.
     rewritten: Cell<u64>,
+    by_record: Cell<u64>,
     /// `verify`: slots that only today's scan makes texel buffers, after another one of the same view.
     others_texels: Cell<u64>,
     /// Runs before each of the two scans.
@@ -138,7 +139,7 @@ impl<F> SlotRuns<F> {
             differs: Cell::new(0),
             #[cfg(test)]
             last: RefCell::default(),
-            raced: Cell::new(0), rewritten: Cell::new(0), others_texels: Cell::new(0),
+            raced: Cell::new(0), rewritten: Cell::new(0), by_record: Cell::new(0), others_texels: Cell::new(0),
             #[cfg(test)]
             meanwhile: RefCell::default(),
             kept: RefCell::default(), declared: RefCell::default(),
@@ -1302,6 +1303,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let same_slot = same_slot && !met;
             let left = slot.as_ref().filter(|_| plain && todays.handed);
             if let Some(slot) = left { todays = translated(slot, &ours); }
+            // A writer can invalidate a named buffer's check between scans. The second scan then
+            // finds the same view by record. Only its stamp and cached signature may differ.
+            let by_record = plain && !ours.guest && !todays.guest && !todays.handed
+                && ours.entry == todays.entry && ours.entry.is_some() && ours.range.is_some()
+                && slot.as_ref().is_some_and(|s| {
+                    valid_slot(s) && todays.stamp.is_some_and(|(record, direct)| {
+                        !direct && s[..12] == record && !guest_descriptors::direct_record(&record)
+                    }) && self.read_guest_slot(heap, index, true).is_some_and(|now| now != *s)
+                });
             // `BAREMETAL_TYPED_ONCE` compares the rest of a texel buffer at the first command that reads it. That of a cached view
             // is what such a command would take, where today's scan has made a plain one. Where it has made the view again, it can
             // have another texture of the same texels: the backend lets go of those not asked for. (An image has no address.)
@@ -1316,7 +1326,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 for shown in [&mut ours, &mut todays] { shown.entry = shown.entry.map(|[gpu, _, words]| [gpu, 0, words & size]); }
             }
             // Today's scan gives a named buffer the stamp and the owner of one.
-            let named = plain && slot.is_some_and(|s| s[12..16] == [0; 4]);
+            let named = by_record || plain && slot.is_some_and(|s| s[12..16] == [0; 4]);
             // Any plain stamp will do: a slot whose writer is not done keeps the one it had.
             if plain { ours.stamp = Some(slot.filter(|_| named).map_or((todays.stamp.unwrap_or_default().0, true), |s| (std::array::from_fn(|i| s[i]), false))); }
             // Today's scan notes a slot without a view as seen, and first clears what a release or a late job of the GPU
@@ -1331,6 +1341,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // The cache can have lost the view since.
             if light { heap.light.borrow_mut().unhide(index, ours == todays); }
             if ours == todays {
+                if by_record {
+                    frame_time::count(Metric::SlotRewritten, 1);
+                    self.slots.rewritten.set(self.slots.rewritten.get() + 1);
+                    let n = self.slots.by_record.get() + 1;
+                    self.slots.by_record.set(n);
+                    if n <= 64 { tracing::warn!(n, "BAREMETAL_SLOT_RUNS: a rewritten slot was found by its record"); }
+                }
                 if others {
                     frame_time::count(Metric::SlotOthersTexels, 1);
                     self.slots.others_texels.set(self.slots.others_texels.get() + 1);
@@ -2111,6 +2128,39 @@ mod tests {
                 // Today's scan passes over the last, and both leave the entry of the first.
                 assert_eq!(written, u64::from(first != then && then != 5), "{first} then {then}, named {names}");
                 assert_eq!(world.shown(1).0.0, [0x3000_0400, 0, 2044], "today's result stays");
+            }
+        }
+    }
+
+    #[test]
+    fn verify_named_buffer_rewrite() {
+        for torn in [false, true] {
+            for fault in [None, Some("entry"), Some("range"), Some("stride")] {
+                let world = World::new((Verify, true));
+                // Synthetic addresses in the mock pool, one constant buffer and its replacement.
+                crate::descriptor::record_with_guest(world.heap.start, View::Constant(0x7000_0400, 256), true);
+                for _ in 0..2 { world.submit(&[(0, 1, None)]); }
+                assert!(world.heap.is_pure(0) && world.records[0][1] < u32::MAX - 1 && world.records[0][3] != 0);
+                assert_eq!((world.host.slots.differs.get(), world.host.slots.rewritten.get()), (0, 0), "{}", world.host.slots.last.borrow());
+                let original = world.shown(0);
+                let (slot, heap, mut scans) = (world.heap.start as *mut u32, world.heap.clone(), 0);
+                let entries = world.host.backend.direct_pool_slots_ptr(&world.heap.heap).unwrap().0;
+                world.host.slots.meanwhile.replace(Some(Box::new(move || {
+                    scans += 1;
+                    if scans != 2 { return; }
+                    // SAFETY: a slot of the test's heap and its entry, which only this thread uses.
+                    unsafe {
+                        if torn { slot.add(4).write(0x7001_0400) } else { slot.add(3).write(0) }
+                        if fault == Some("entry") { entries.write([0; 3]); }
+                        if fault == Some("stride") { heap.strides.borrow().as_ref().unwrap().ptr().cast::<u32>().write(original.0.2 + 1); }
+                    }
+                    if fault == Some("range") { heap.title_views.borrow_mut().insert(0, (0x7001_0400, 256, None)); }
+                })));
+                world.submit(&[(0, 1, None)]);
+                let counts = (world.host.slots.differs.get(), world.host.slots.rewritten.get());
+                assert_eq!(counts, if fault.is_some() { (1, 0) } else { (0, 1) }, "torn {torn}, {fault:?}: {}", world.host.slots.last.borrow());
+                assert_eq!(world.shown(0), original);
+                assert_eq!((world.heap.is_pure(0), world.heap.mirrored.borrow().get(&0).is_none()), (fault.is_none(), fault.is_none()));
             }
         }
     }
