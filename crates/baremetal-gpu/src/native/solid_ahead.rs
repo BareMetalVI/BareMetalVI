@@ -166,26 +166,35 @@ pub fn prepare(list: Vec<Solid>, limit: Duration, done: &AtomicUsize) -> Prepare
     let started = Instant::now();
     // The programs are read here: a round holds the lock that the title's threads need.
     let items = list.into_iter().map(|solid| {
-        let programs = (started.elapsed() <= limit).then(|| solid.kept_programs(false));
+        let programs = (started.elapsed() <= limit).then(|| solid.kept_programs(false, false));
         let linked = programs.flatten().and_then(|(_, linked)| linked);
         (solid, linked)
     });
-    glue::in_rounds(items, done, Duration::from_millis(50), round)
+    let exact = |solid: &Solid| solid.kept_programs(true, true).and_then(|(_, linked)| linked);
+    glue::in_rounds(items, done, Duration::from_millis(50), |t, open| round(t, open, exact))
 }
 
 type Open = (Solid, Option<Linked>);
 
 /// One round (`Title::prepare_compute_round`): what is still open, how many were made, how many
-/// failed. Nothing is counted or logged as the title's own work.
-fn round(t: &mut MetalTitle, open: Vec<Open>) -> (Vec<Open>, usize, usize) {
+/// failed. Nothing is counted or logged as the title's own work. `exact`: the programs without the
+/// inexact maths, for those that crash Metal's compiler; asked for once.
+fn round(t: &mut MetalTitle, open: Vec<Open>, exact: impl Fn(&Solid) -> Option<Linked>) -> (Vec<Open>, usize, usize) {
     let own = t.shaders.clone();
     t.shaders.quiet = true;
     t.compile_wait = Duration::ZERO;
     let (mut still, mut made, mut failed) = (Vec::new(), 0, 0);
     for (solid, linked) in open {
-        let Some(linked) = linked else { continue };
+        let Some(mut linked) = linked else { continue };
         let put_off = t.shaders.put_off;
-        let pipe = glue::linked_pipe(t, &linked, &solid.state, &solid.name());
+        let mut pipe = glue::linked_pipe(t, &linked, &solid.state, &solid.name());
+        if pipe.wants_exact_maths()
+            && let Some(exact) = exact(&solid).filter(|exact| !exact.same(&linked))
+        {
+            tracing::info!("{} crashes Metal's compiler: made again with exact maths", solid.name());
+            pipe = glue::linked_pipe(t, &exact, &solid.state, &solid.name());
+            linked = exact;
+        }
         if t.shaders.put_off != put_off {
             still.push((solid, Some(linked)));
         } else if matches!(pipe, Pipe::Render(..)) {
@@ -210,25 +219,25 @@ impl Solid {
     /// Translates its programs, for the command: whether the caches held them already, and whether
     /// there are any (`false`: refused). `None` without their containers.
     pub fn translate(&self) -> Option<(bool, bool)> {
-        let (cached, programs) = self.kept_programs(true)?;
+        let (cached, programs) = self.kept_programs(false, true)?;
         Some((cached, programs.is_some()))
     }
 
-    fn kept_programs(&self, make: bool) -> Option<(bool, Option<Linked>)> {
+    fn kept_programs(&self, exact_maths: bool, make: bool) -> Option<(bool, Option<Linked>)> {
         let kept = crate::prewarm::kept_dir()?;
         let first = shaders::read_kept(&kept.join(&self.first))?;
         let pixel = match &self.pixel {
             Some(pixel) => Some(shaders::read_kept(&kept.join(pixel))?),
             None => None,
         };
-        Some(self.programs(&first, pixel.as_deref(), make))
+        Some(self.programs(&first, pixel.as_deref(), exact_maths, make))
     }
 
     /// Whether the caches hold its programs as it draws with them, and these programs; what the
     /// caches do not hold is made if `make`.
-    fn programs(&self, first: &[u8], pixel: Option<&[u8]>, make: bool) -> (bool, Option<Linked>) {
+    fn programs(&self, first: &[u8], pixel: Option<&[u8]>, exact_maths: bool, make: bool) -> (bool, Option<Linked>) {
         if self.stage == "mesh" {
-            return pipeline::link_cached(first, pixel, make);
+            return pipeline::link_cached(first, pixel, exact_maths, make);
         }
         // No extra parameters: the plain translation, or that for rectangles.
         let (rect, none) = (self.state.rectangles(), [0; 32]);
@@ -254,6 +263,7 @@ impl Solid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::title::why;
 
     const MESH: u64 = 24;
     const VERTEX: u64 = 1;
@@ -358,12 +368,12 @@ mod tests {
             let (shaders, state) = created(&stream);
             let solid = parse(&line(&stream, &shaders, &state).unwrap()).unwrap();
             let name = solid.stage;
-            let (_, linked) = solid.programs(&first, Some(&pixel), true);
+            let (_, linked) = solid.programs(&first, Some(&pixel), false, true);
             assert!(linked.is_some(), "{name}");
             let (mut open, mut made) = (vec![(solid, linked)], 0);
             let deadline = Instant::now() + Duration::from_secs(30);
             while !open.is_empty() {
-                let (still, now, failed) = round(&mut t, open);
+                let (still, now, failed) = round(&mut t, open, |_| None);
                 assert_eq!(failed, 0, "{name}");
                 assert!(Instant::now() < deadline, "never made");
                 (open, made) = (still, made + now);
@@ -380,5 +390,70 @@ mod tests {
             assert!(matches!(drawn, Pipe::Render(..)), "{name}: {:?}", t.shaders);
             assert_eq!(counts(&t), (0, 0, 1), "{name}");
         }
+    }
+
+    /// Metal's compiler crashes on some programs only with the inexact maths (#1152): made ahead and
+    /// by the title's draw, such a pair gets a pipeline without them. Here Metal makes none of the
+    /// pixel program, and `FAULT` says why.
+    #[test]
+    fn a_pair_that_crashes_metals_compiler_is_made_with_exact_maths() {
+        const CRASH: &str = "XPC_ERROR_CONNECTION_INTERRUPTED";
+        let (first, mut pixel) = baremetal_shader::native::synthetic::grid_pair(6, false, 64);
+        pixel.extend_from_slice(b"exact-maths"); // a pair of this test's own
+        let stream = stream(MESH, &first, &pixel, SIX, 3, 0);
+        let (shaders, state) = created(&stream);
+        let solid = || parse(&line(&stream, &shaders, &state).unwrap()).unwrap();
+        let mut broken = solid().programs(&first, Some(&pixel), false, true).1.unwrap();
+        Arc::make_mut(broken.pixel.as_mut().unwrap()).dxil = b"no program".to_vec().into();
+        pipeline::keep_linked_for_test(&shaders[0], &shaders[1], broken.clone());
+        let deadline = Instant::now() + Duration::from_secs(60);
+
+        // By a draw. Its frame has its whole budget, and yet the second translation is not its work.
+        let Some(mut t) = crate::native::tests::addr_tests::title() else {
+            return;
+        };
+        t.compile_wait = Duration::from_secs(30);
+        shaders::FAULT.set(Some(baremetal_metal::gfx::CRASHED_EARLIER));
+        // Metal has refused it before the draw, which then takes nothing of its frame's budget.
+        assert!(glue::linked_pipe(&mut t, &broken, &state, "refused").wants_exact_maths());
+        glue::with_spent_frame_budget(|| ()); // whole again after it
+        let mut drawn = || {
+            let stages = ["mesh", "pixel"].into_iter().zip(shaders.clone()).collect();
+            glue::make_host_pipe_for_test(&mut t, stages, Some(state.clone()))
+        };
+        assert!(matches!(drawn(), Pipe::Refused(w) if why::is_put_off(w)));
+        assert!(!glue::frame_left_now().is_zero());
+        while !matches!(drawn(), Pipe::Render(..)) {
+            assert!(Instant::now() < deadline, "never drawn");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Made ahead: what came of it, and how often it was translated again.
+        let ahead = |why, exact: &dyn Fn(&Solid) -> Option<Linked>| {
+            shaders::FAULT.set(Some(why));
+            let mut t = crate::native::tests::addr_tests::title().unwrap();
+            let asked = std::cell::Cell::new(0);
+            let (mut open, mut ends) = (vec![(solid(), Some(broken.clone()))], (0, 0));
+            while !open.is_empty() {
+                let (still, made, failed) = round(&mut t, open, |solid| {
+                    asked.set(asked.get() + 1);
+                    exact(solid)
+                });
+                assert!(Instant::now() < deadline, "never made");
+                (open, ends) = (still, (ends.0 + made, ends.1 + failed));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            (ends, asked.get())
+        };
+        let exact = |s: &Solid| s.programs(&first, Some(&pixel), true, true).1;
+        assert_eq!(ahead(CRASH, &exact), ((1, 0), 1));
+        assert_eq!(ahead(baremetal_metal::gfx::CRASHED_EARLIER, &exact), ((1, 0), 1));
+        // Where the exact form is the same one, or there is none, that is the end of it.
+        assert_eq!(ahead(CRASH, &|_| Some(broken.clone())), ((0, 1), 1));
+        assert_eq!(ahead(CRASH, &|_| None), ((0, 1), 1));
+        // So it is where Metal refuses the pipeline for another reason: exact maths would not help.
+        let other = "Metal's compiler took over 60 s (refused for this run)";
+        assert_eq!(ahead(other, &exact), ((0, 1), 0));
+        shaders::FAULT.set(None);
     }
 }

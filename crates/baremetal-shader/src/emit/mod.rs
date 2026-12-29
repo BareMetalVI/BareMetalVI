@@ -702,6 +702,9 @@ pub struct Options {
     /// real branches, 33554432, the native halves of compute, 65536, the range checks of its
     /// own, 4096 and 8192, its own barriers, 8, and the shorter legacy multiply, 524288.
     pub shader_opt: u32,
+    /// No inexact maths (`lower/fast_math.rs`), whatever [`Self::shader_opt`] and the variable say:
+    /// the second try for a program Metal's compiler crashes on with it (#1152).
+    pub exact_maths: bool,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
     /// the page table of "Title memory" to find the host view, but mark nothing, so the
@@ -800,6 +803,7 @@ impl Default for Options {
             short_norms: false,
             lone_skips: false,
             shader_opt: 0,
+            exact_maths: false,
             zero_copy_memory: false,
             native_f16: false,
             rect_list: false,

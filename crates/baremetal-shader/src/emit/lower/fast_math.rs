@@ -13,6 +13,9 @@
 //!
 //! None of the three touches a program of [`exact`], a comparison, `v_fract_f32` (WinMac's shorter
 //! form reached 1), a median's answer to a NaN, or a ray test (`bvh.rs`).
+//!
+//! Metal's compiler crashes on a few programs with both bits (#1152): the host makes those again
+//! without inexact maths (`Options::exact_maths`).
 
 use super::*;
 

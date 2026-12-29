@@ -4,7 +4,8 @@
 use super::Lowered;
 use super::shader_opt::{BITS, LOOSE_LEGACY_MUL, LOOSE_MATH, LOOSE_MINMAX, TESTED_LEGACY_MUL};
 use crate::ShaderError;
-use crate::emit::console_tests::lower_body;
+use crate::emit::Options;
+use crate::emit::console_tests::{lower_body, lower_body_options};
 use crate::emit::export_tests::{element, lowered};
 use crate::native::{HwStage, StageIo};
 
@@ -36,6 +37,20 @@ fn each_loose_bit_changes_its_own_operations() {
         for bit in [TESTED_LEGACY_MUL, LOOSE_LEGACY_MUL, LOOSE_MATH, LOOSE_MINMAX] {
             assert_eq!(made(bit) != exact, bits & bit != 0, "{name}, bit {bit}");
         }
+    }
+}
+
+#[test]
+fn exact_maths_leaves_out_every_loose_bit() {
+    // v_xor_b32 v1, 42, v0; v_mul_legacy_f32 v2, v0, v1; v_add_f32 v2, v2, v1; v_max_f32 v2, v2, v1
+    let body = [0x3A02_00AA, 0x0E04_0300, 0x0604_0302, 0x2004_0302];
+    let made = |bits, exact_maths| {
+        let options = Options { exact_maths, shader_opt: bits, ..Options::default() };
+        dxil(bits, || lower_body_options(&body, 64, 0, options))
+    };
+    for bit in [TESTED_LEGACY_MUL, LOOSE_LEGACY_MUL, LOOSE_MATH, LOOSE_MINMAX] {
+        assert_ne!(made(bit, false), made(0, false), "bit {bit}");
+        assert_eq!(made(bit, true), made(0, false), "bit {bit}");
     }
 }
 

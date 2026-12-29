@@ -456,7 +456,7 @@ fn lower_program_with(
         let bit = |bit| options.shader_opt & bit != 0 || shader_opt::on(bit);
         lower.lone_skips = options.lone_skips || bit(shader_opt::LONE_SKIPS);
         lower.settled_joins = bit(shader_opt::SETTLED_JOINS);
-        let loose = |b| !fast_math::exact(parts.native.stage, parts.io) && bit(b);
+        let loose = |b| !options.exact_maths && !fast_math::exact(parts.native.stage, parts.io) && bit(b);
         lower.loose_math = loose(shader_opt::LOOSE_MATH);
         lower.loose_minmax = loose(shader_opt::LOOSE_MINMAX);
         lower.s.loose_legacy_mul = loose(shader_opt::LOOSE_LEGACY_MUL);
