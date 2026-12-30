@@ -378,8 +378,8 @@ enum QueueItem {
 /// State used to track committed producers and lower bounded, error-safe intra-frame waits to
 /// GPU `encodeWaitForEvent`.
 struct GpuWaitLowering<B: PresentBackend + super::host::DescriptorBackend> {
-    /// Committed queue `Signal`s keyed by `Rc::as_ptr(&fence) as usize`.
-    committed_signals: HashMap<usize, CommittedSignal<B>>,
+    /// Committed queue `Signal`s keyed by `(Rc::as_ptr(&fence) as usize, producer_queue_id)`.
+    committed_signals: HashMap<(usize, usize), CommittedSignal<B>>,
     /// In-flight committed trailing `Write32/64BitValueBottomOfPipeX` entries.
     committed_value_writes: Vec<CommittedValueWrite<B>>,
     /// Host-only fences + monotonic sequences for committed bottom-of-pipe value writes (never
@@ -444,31 +444,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> GpuWaitLowering<B> {
 
     /// Whether `queue` still has a lowered GPU wait whose target its fence has not reached.
     fn has_active_gpu_wait(&self, backend: &B, queue: usize) -> bool {
-        self.active_gpu_waits.get(&queue).is_some_and(|waits| {
+        let pending = self.pending_gpu_waits.get(&queue).is_some_and(|waits| {
             waits.iter().any(|(fence, target)| backend.completed(fence) < *target)
-        })
+        });
+        pending
+            || self.active_gpu_waits.get(&queue).is_some_and(|waits| {
+                waits.iter().any(|(fence, target)| backend.completed(fence) < *target)
+            })
     }
 
     /// Drops lowered GPU waits whose fence has reached their target.
     fn prune_reached_gpu_waits(&mut self, backend: &B) {
         self.active_gpu_waits.retain(|_, waits| {
             waits.retain(|(fence, target)| backend.completed(fence) < *target);
-            !waits.is_empty()
-        });
-    }
-
-    /// Drops lowered GPU waits on `fence` (the title released it).
-    fn forget_fence_gpu_waits(&mut self, fence: &Rc<B::Fence>) {
-        self.active_gpu_waits.retain(|_, waits| {
-            waits.retain(|(wf, _)| !Rc::ptr_eq(wf, fence));
-            !waits.is_empty()
-        });
-    }
-
-    /// Drops lowered GPU waits on `fence` above a rewound `value`.
-    fn rewind_fence_gpu_waits(&mut self, fence: &Rc<B::Fence>, value: u64) {
-        self.active_gpu_waits.retain(|_, waits| {
-            waits.retain(|(wf, target)| !Rc::ptr_eq(wf, fence) || value >= *target);
             !waits.is_empty()
         });
     }
@@ -1188,9 +1176,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.ghost(key);
         }
         if let Some(f) = self.fences.remove(&key) {
+            let ptr = Rc::as_ptr(&f) as usize;
             let mut lower = self.lower.borrow_mut();
-            lower.committed_signals.remove(&(Rc::as_ptr(&f) as usize));
-            lower.forget_fence_gpu_waits(&f);
+            lower.committed_signals.retain(|&(p, _), _| p != ptr);
+            for waits in lower.pending_gpu_waits.values_mut() {
+                waits.retain(|(wf, _)| !Rc::ptr_eq(wf, &f));
+            }
+            lower.pending_gpu_waits.retain(|_, waits| !waits.is_empty());
         }
         self.requested.remove(&key);
         // A CPU Signal kept for it and not moved to a ghost: a new fence at the address has none.
@@ -1252,6 +1244,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // A queue made at the same address is not ordered behind this one, so not on its event.
         let lower = self.lower.get_mut();
         lower.value_fences.remove(&key);
+        lower.pending_gpu_waits.remove(&key);
         lower.active_gpu_waits.remove(&key);
         self.back.forget_queue(key);
     }
@@ -1309,14 +1302,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.host.backend.signal(&f, value);
                 let ptr = Rc::as_ptr(&f) as usize;
                 let mut lower = self.lower.borrow_mut();
-                if lower.committed_signals.get(&ptr).is_some_and(|s| value < s.value) {
-                    lower.committed_signals.remove(&ptr);
-                }
+                let weak = Rc::downgrade(&f);
+                lower.committed_signals.retain(|&(p, _), s| {
+                    p != ptr || !s.fence.ptr_eq(&weak) || s.value <= value
+                });
                 for waits in lower.pending_gpu_waits.values_mut() {
                     waits.retain(|(wf, wv)| !Rc::ptr_eq(wf, &f) || value >= *wv);
                 }
                 lower.pending_gpu_waits.retain(|_, waits| !waits.is_empty());
-                lower.rewind_fence_gpu_waits(&f, value);
             }
             // Kept: the title reads it back, Waits for it go on, the fence is made at it (#486).
             Err(e) => {
@@ -1577,7 +1570,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let lower = self.lower.borrow();
             state.lower.clear();
             state.lower.extend(self.fences.iter().filter_map(|(&key, f)| {
-                (lower.committed_signals.contains_key(&(Rc::as_ptr(f) as usize))
+                let ptr = Rc::as_ptr(f) as usize;
+                (lower.committed_signals.keys().any(|&(p, _)| p == ptr)
                     || lower.pending_gpu_waits.values().flatten().any(|(wait, _)| Rc::ptr_eq(f, wait)))
                 .then_some(key)
             }));
@@ -1987,8 +1981,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                                         return true;
                                     }
                                     let ptr = Rc::as_ptr(wf) as usize;
-                                    l.committed_signals.get(&ptr).is_some_and(|sig| {
-                                        sig.fence.ptr_eq(&Rc::downgrade(wf))
+                                    let weak = Rc::downgrade(wf);
+                                    l.committed_signals.iter().any(|(&(p, _), sig)| {
+                                        p == ptr
+                                            && sig.fence.ptr_eq(&weak)
                                             && sig.value >= want
                                             && producer_within_wait_budget(
                                                 &host.backend,
@@ -2045,10 +2041,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                                 .entry(consumer_queue)
                                 .or_default()
                                 .push((f.clone(), target));
-                            l.active_gpu_waits
-                                .entry(consumer_queue)
-                                .or_default()
-                                .push((f.clone(), target));
                             return target;
                         }
                     }
@@ -2074,7 +2066,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
         let mut execute_piece = |queue: usize,
                                  lists: Vec<Rc<NativeList<B>>>,
-                                 mut gpu_waits: Vec<(Rc<B::Fence>, u64)>| {
+                                 mut gpu_waits: Vec<(Rc<B::Fence>, u64)>,
+                                 active_waits: Vec<(Rc<B::Fence>, u64)>| {
             stats.pieces += 1;
             // A queue the title released while its work was held, or one that could not be made
             // when the work came, is made now: dropped, the work lost its value writes (#532).
@@ -2093,6 +2086,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                 },
             };
+            let active_fences: Vec<usize> = active_waits
+                .iter()
+                .map(|(f, _)| Rc::as_ptr(f) as usize)
+                .collect();
             normalize_gpu_waits(&host.backend, &mut gpu_waits);
             let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
                 gpu_waits.iter().map(|(f, v)| (f, *v)).collect();
@@ -2131,6 +2128,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let began = super::hold_trace::began();
             match host.execute_held(&q, &refs, Some(&lists), &wait_refs, &signals) {
                 Ok(()) => {
+                    let activate: Vec<(Rc<B::Fence>, u64)> = gpu_waits
+                        .iter()
+                        .filter(|(f, _)| active_fences.contains(&(Rc::as_ptr(f) as usize)))
+                        .cloned()
+                        .collect();
+                    if !activate.is_empty() {
+                        lower
+                            .borrow_mut()
+                            .active_gpu_waits
+                            .entry(queue)
+                            .or_default()
+                            .extend(activate);
+                    }
                     let number = host.backend.queue_commit_progress(&q).map(|(c, _)| c);
                     super::hold_trace::submitted(began, queue, number, &lists);
                     #[cfg(target_os = "macos")]
@@ -2268,11 +2278,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
             let mut cur_waits: Vec<(Rc<B::Fence>, u64)>;
-            let mut per_seg_waits: Vec<(Rc<NativeList<B>>, Vec<(Rc<B::Fence>, u64)>)> =
-                Vec::with_capacity(lists.len());
+            let mut cur_active_waits: Vec<(Rc<B::Fence>, u64)>;
+            let mut per_seg_waits: Vec<(
+                Rc<NativeList<B>>,
+                Vec<(Rc<B::Fence>, u64)>,
+                Vec<(Rc<B::Fence>, u64)>,
+            )> = Vec::with_capacity(lists.len());
             {
                 let l = &mut *lower.borrow_mut();
                 cur_waits = l.pending_gpu_waits.remove(&queue).unwrap_or_default();
+                cur_active_waits = cur_waits.clone();
                 for seg in lists {
                     let ptr = Rc::as_ptr(&seg) as usize;
                     l.held_write_ranges.remove(&ptr);
@@ -2285,6 +2300,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         }
                     }
                     let mut seg_gpu_waits = Vec::new();
+                    let mut seg_active_waits = Vec::new();
                     if let Some(waits) = l.segment_waits.remove(&ptr)
                         && error_safe
                     {
@@ -2303,11 +2319,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                             super::hold_trace::let_go(ptr, w, in_memory, writer.is_some());
                             if let Some(cw) = writer {
                                 let wait = (cw.fence.clone(), cw.fence_value);
+                                // Same-queue value waits are ordered by their queue's own FIFO and
+                                // do not create a cross-queue wait cycle; tracking them as active
+                                // would falsely block waits from other queues onto this one.
+                                if cw.producer_queue_id != queue {
+                                    seg_active_waits.push(wait.clone());
+                                }
                                 #[cfg(target_os = "macos")]
                                 let (producer_queue, producer_commit_seq) =
                                     (cw.producer_queue.clone(), cw.producer_commit_seq);
-                                seg_gpu_waits.push(wait.clone());
-                                l.active_gpu_waits.entry(queue).or_default().push(wait);
+                                seg_gpu_waits.push(wait);
                                 #[cfg(target_os = "macos")]
                                 if producer_ahead(&host.backend, &producer_queue, producer_commit_seq)
                                     .is_some_and(|n| n > MAX_GPU_WAIT_AHEAD)
@@ -2319,23 +2340,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                             }
                         }
                     }
-                    per_seg_waits.push((seg, seg_gpu_waits));
+                    per_seg_waits.push((seg, seg_gpu_waits, seg_active_waits));
                 }
             }
             // Split the piece at any later segment that carries lowered GPU waits so earlier
             // segments in the same piece never wait on a later segment's event.
             let mut cur_lists: Vec<Rc<NativeList<B>>> = Vec::new();
-            for (seg, seg_waits) in per_seg_waits {
+            for (seg, seg_waits, seg_active) in per_seg_waits {
                 if !cur_lists.is_empty() && !seg_waits.is_empty() {
                     let piece = std::mem::take(&mut cur_lists);
                     let waits = std::mem::take(&mut cur_waits);
-                    execute_piece(queue, piece, waits);
+                    let active = std::mem::take(&mut cur_active_waits);
+                    execute_piece(queue, piece, waits, active);
                 }
                 cur_waits.extend(seg_waits);
+                cur_active_waits.extend(seg_active);
                 cur_lists.push(seg);
             }
             if !cur_lists.is_empty() {
-                execute_piece(queue, cur_lists, cur_waits);
+                execute_piece(queue, cur_lists, cur_waits, cur_active_waits);
             }
         };
         let mut signal = |n: usize, _: u64| {
@@ -2366,21 +2389,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     let mut l = lower.borrow_mut();
                     let ptr = Rc::as_ptr(f) as usize;
                     let weak = Rc::downgrade(f);
-                    if l.committed_signals
-                        .get(&ptr)
-                        .is_some_and(|s| s.fence.ptr_eq(&weak) && *value < s.value)
-                    {
-                        // A GPU rewind invalidates the earlier higher committed signal and any
+                    if l.committed_signals.iter().any(|(&(p, _), s)| {
+                        p == ptr && s.fence.ptr_eq(&weak) && *value < s.value
+                    }) {
+                        // A GPU rewind invalidates the earlier higher committed signals and any
                         // queued GPU wait above the rewound value.
-                        l.committed_signals.remove(&ptr);
+                        l.committed_signals.retain(|&(p, _), s| {
+                            p != ptr || !s.fence.ptr_eq(&weak) || s.value <= *value
+                        });
                         for waits in l.pending_gpu_waits.values_mut() {
                             waits.retain(|(wf, wv)| !Rc::ptr_eq(wf, f) || *value >= *wv);
                         }
                         l.pending_gpu_waits.retain(|_, waits| !waits.is_empty());
-                        l.rewind_fence_gpu_waits(f, *value);
                     } else {
                         l.committed_signals.insert(
-                            ptr,
+                            (ptr, *q_key),
                             CommittedSignal {
                                 fence: weak,
                                 producer_queue_id: *q_key,
@@ -4028,6 +4051,229 @@ mod gpu_wait_lowering_tests {
     }
 
     #[test]
+    fn forget_queue_drops_pending_gpu_waits_for_recreated_queue() {
+        let va: usize = 0x6100_0000;
+        let (_backing, memory) = test_pool(321, va);
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let f20 = t.fence(20, 0).unwrap();
+        let f20_id = f20.0;
+        t.lower
+            .borrow_mut()
+            .pending_gpu_waits
+            .insert(1, vec![(f20.clone(), 7)]);
+        t.forget_queue(1);
+        assert!(
+            !t.lower.borrow().pending_gpu_waits.contains_key(&1),
+            "forget_queue must scrub pending_gpu_waits for the released queue key"
+        );
+
+        t.submit_synced(1, vec![(fill_list(va as u64, 0x11), vec![])]);
+        let subs = t.host.backend.take_submits();
+        assert_eq!(subs.len(), 1);
+        assert!(
+            subs[0].waits.is_empty(),
+            "an old wait must not replay onto a recreated queue at the same key"
+        );
+        assert_ne!(subs[0].waits, vec![(f20_id, 7)]);
+    }
+
+    #[test]
+    fn forget_fence_scrubs_pending_but_keeps_active_gpu_waits_until_completion() {
+        let va: usize = 0x6180_0000;
+        let (_backing, memory) = test_pool(322, va);
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let q1 = *t.queue(1).unwrap();
+        let f20 = t.fence(20, 0).unwrap();
+        t.host.backend.set_in_flight(q1, 1);
+        t.signal_queue(1, 20, 0, 7);
+        let _ = t.host.backend.take_submits();
+
+        t.host.backend.set_in_flight(q1, 1);
+        t.wait_queue(2, 20, 0, 7);
+        t.submit_synced(2, vec![(fill_list(va as u64, 0x22), vec![])]);
+        let subs = t.host.backend.take_submits();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].waits, vec![(f20.0, 7)]);
+        assert!(t.lower.borrow().has_active_gpu_wait(&t.host.backend, 2));
+
+        t.lower
+            .borrow_mut()
+            .pending_gpu_waits
+            .insert(3, vec![(f20.clone(), 7)]);
+        t.forget_fence(20);
+        {
+            let l = t.lower.borrow();
+            assert!(
+                l.pending_gpu_waits.get(&3).is_none_or(Vec::is_empty),
+                "forget_fence must scrub pending waits on the released fence"
+            );
+            assert!(
+                l.has_active_gpu_wait(&t.host.backend, 2),
+                "forget_fence must keep already-submitted GPU waits until the fence completes"
+            );
+            assert_eq!(l.active_gpu_waits.get(&2).map_or(0, Vec::len), 1);
+        }
+
+        t.host.backend.signal(&f20, 7);
+        t.pump();
+        assert!(
+            !t.lower.borrow().has_active_gpu_wait(&t.host.backend, 2),
+            "the active wait is dropped once the fence completes"
+        );
+    }
+
+    #[test]
+    fn fence_rewind_keeps_in_flight_active_gpu_waits_until_completion() {
+        let va: usize = 0x6200_0000;
+        let (_backing, memory) = test_pool(323, va);
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let q1 = *t.queue(1).unwrap();
+        let f20 = t.fence(20, 0).unwrap();
+        t.host.backend.set_in_flight(q1, 1);
+        t.signal_queue(1, 20, 0, 10);
+        let _ = t.host.backend.take_submits();
+
+        t.host.backend.set_in_flight(q1, 1);
+        t.wait_queue(2, 20, 0, 10);
+        t.submit_synced(2, vec![(fill_list(va as u64, 0x33), vec![])]);
+        let subs = t.host.backend.take_submits();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].waits, vec![(f20.0, 10)]);
+        assert!(t.lower.borrow().has_active_gpu_wait(&t.host.backend, 2));
+
+        t.lower
+            .borrow_mut()
+            .pending_gpu_waits
+            .insert(3, vec![(f20.clone(), 10)]);
+        t.signal_cpu(20, 0, 0); // rewind the fence
+        {
+            let l = t.lower.borrow();
+            assert!(
+                l.pending_gpu_waits.get(&3).is_none_or(Vec::is_empty),
+                "rewind must scrub pending waits above the rewound value"
+            );
+            assert!(
+                l.has_active_gpu_wait(&t.host.backend, 2),
+                "rewind must keep already-submitted GPU waits active until the fence completes"
+            );
+            assert_eq!(l.active_gpu_waits.get(&2).map_or(0, Vec::len), 1);
+        }
+
+        t.host.backend.signal(&f20, 10);
+        t.pump();
+        assert!(
+            !t.lower.borrow().has_active_gpu_wait(&t.host.backend, 2),
+            "the active wait is dropped once the fence completes"
+        );
+    }
+
+    #[test]
+    fn execute_piece_failure_does_not_leak_active_gpu_waits() {
+        let va: usize = 0x6280_0000;
+        let (_backing, memory) = test_pool(324, va);
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let q1 = *t.queue(1).unwrap();
+        t.host.backend.set_in_flight(q1, 1);
+        t.signal_queue(1, 20, 0, 7);
+        let _ = t.host.backend.take_submits();
+        t.wait_queue(2, 20, 0, 7);
+        t.host.backend.refuses.set(true);
+        t.submit_synced(2, vec![(fill_list(va as u64, 0x44), vec![])]);
+        assert!(t.host.backend.take_submits().is_empty());
+        {
+            let l = t.lower.borrow();
+            assert!(
+                l.active_gpu_waits.get(&2).is_none_or(Vec::is_empty),
+                "a refused piece must not leak its fence wait into active_gpu_waits"
+            );
+            assert!(!l.has_active_gpu_wait(&t.host.backend, 2));
+        }
+        t.host.backend.refuses.set(false);
+
+        // The same for a lowered value wait.
+        let (_backing2, memory2) = test_pool(325, va + 0x1000);
+        let mut t = Title::new(EventWaitBackend::new(true), memory2);
+        t.set_texture_back(false);
+        let q1 = *t.queue(1).unwrap();
+        t.host.backend.set_in_flight(q1, 1);
+        let flag = (va + 0x1040) as u64;
+        let mut prod = NativeList::default();
+        prod.write_value(flag, 1, 8);
+        t.submit_synced(1, vec![(prod, vec![])]);
+        let prod_subs = t.host.backend.take_submits();
+        assert_eq!(prod_subs.len(), 1);
+        t.host.backend.refuses.set(true);
+        t.submit_synced(2, vec![(fill_list((va + 0x1080) as u64, 0x55), vec![ge(flag, 1)])]);
+        assert!(t.host.backend.take_submits().is_empty());
+        let l = t.lower.borrow();
+        assert!(
+            l.active_gpu_waits.get(&2).is_none_or(Vec::is_empty),
+            "a refused piece must not leak its value wait into active_gpu_waits"
+        );
+        assert!(!l.has_active_gpu_wait(&t.host.backend, 2));
+    }
+
+    #[test]
+    fn multi_producer_signals_keep_a_clean_producer_available_for_lowering() {
+        let va: usize = 0x6300_0000;
+        let (_backing, memory) = test_pool(326, va);
+        let mut t = Title::new(EventWaitBackend::new(true), memory);
+        t.set_texture_back(false);
+
+        let q1 = *t.queue(1).unwrap();
+        let q2 = *t.queue(2).unwrap();
+        let q3 = *t.queue(3).unwrap();
+        let q4 = *t.queue(4).unwrap();
+        t.host.backend.set_in_flight(q1, 1);
+        t.host.backend.set_in_flight(q2, 1);
+        t.host.backend.set_in_flight(q3, 1);
+
+        // Queue 1 has an active lowered wait on queue 3's signal.
+        t.signal_queue(3, 10, 0, 1);
+        let _ = t.host.backend.take_submits();
+        t.wait_queue(1, 10, 0, 1);
+        t.submit_synced(1, vec![(fill_list(va as u64, 0x11), vec![])]);
+        let subs = t.host.backend.take_submits();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].queue, q1);
+        assert!(t.lower.borrow().has_active_gpu_wait(&t.host.backend, 1));
+
+        // Two queues signal the same fence: first the clean queue 2, then blocked queue 1.
+        t.signal_queue(2, 20, 0, 7);
+        t.signal_queue(1, 20, 0, 7);
+        let _ = t.host.backend.take_submits();
+        assert_eq!(
+            t.lower
+                .borrow()
+                .committed_signals
+                .keys()
+                .filter(|&&(_, producer)| producer == 1 || producer == 2)
+                .count(),
+            2,
+            "both producers must remain recorded for the shared fence"
+        );
+
+        // A consumer waiting on the shared fence lowers because queue 2 is clean, even though the
+        // last signal on the fence came from queue 1, which still has an active wait.
+        t.wait_queue(4, 20, 0, 7);
+        t.submit_synced(4, vec![(fill_list(va as u64 + 0x40, 0x22), vec![])]);
+        assert!(!t.held.holds_work(4));
+        let subs = t.host.backend.take_submits();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].queue, q4);
+        assert_eq!(subs[0].waits.len(), 1);
+        assert_eq!(subs[0].waits[0].1, 7);
+    }
+
+    #[test]
     fn trailing_barrier_and_ping_pong_self_write_allow_value_wait_lowering() {
         let va: usize = 0x5500_0000;
         let (_backing, memory) = test_pool(306, va);
@@ -4742,6 +4988,7 @@ mod gpu_wait_lowering_tests {
         assert!(own.gpu_waits > 0 && own.looked > 0);
         let unlimited = all(|_| 2);
         assert_eq!(unlimited.too_early, 0);
+        assert!(unlimited.far_ahead > 0, "no wait was far ahead of its writer");
         assert!(unlimited.gpu_waits > 0, "no wait went to the GPU without the limit");
         assert_eq!(all(|r| 1 + r.below(2)).too_early, 0, "1 and 2 in turn");
         all(|r| r.below(3)); // as in an A/B run: that the GPU never gets stuck
