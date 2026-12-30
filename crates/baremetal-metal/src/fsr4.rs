@@ -86,11 +86,10 @@ fn roomy(memory: u64) -> bool {
     memory >= 16 << 30
 }
 
-/// The model for a Mac with this much memory if the player names none: the cheaper one below 24 GB, where the
-/// base chips are.
-// shortcut: by memory, not by chip; ask the GPU's family once an M4's times are known.
-fn model_for(memory: u64) -> &'static str {
-    if memory < 24 << 30 { "lite" } else { "full" }
+/// The model for a Mac with this much memory if the player names none. Pre-Apple10 GPUs lack NAX
+/// tensor units and use `lite` at any memory size; Apple10+ uses `full` from 24 GiB on.
+fn model_for(memory: u64, apple10: bool) -> &'static str {
+    if apple10 && memory >= 24 << 30 { "full" } else { "lite" }
 }
 
 /// A runtime that is known and may be loaded.
@@ -247,11 +246,11 @@ impl Tries {
 }
 
 /// The model that `BAREMETAL_FSR4_MODEL` names, or the one for this Mac.
-fn model() -> Result<&'static CStr, String> {
+fn model(apple10: bool) -> Result<&'static CStr, String> {
     let mut asked = baremetal_core::switches::FSR4_MODEL.value();
     if asked == "auto" {
-        asked = model_for(crate::metal::physical_memory()).into();
-        tracing::info!(model = %asked, "FSR 4: the model for this Mac's memory");
+        asked = model_for(crate::metal::physical_memory(), apple10).into();
+        tracing::info!(model = %asked, apple10, "FSR 4: the model for this Mac");
     }
     let found = MODELS.iter().find(|(name, _)| *name == asked);
     found
@@ -269,8 +268,9 @@ fn ready(
     let output = output.map(|side| side as usize);
     let input = output.map(|side| (side as f32 * scale) as usize);
     let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+    let apple10 = dev.supportsFamily(MTLGPUFamily::Apple10);
     crate::gfx::title_upscale::compile(&dev)?;
-    let cost = prove(&runtime, model()?, &dev, input, output)?;
+    let cost = prove(&runtime, model(apple10)?, &dev, input, output)?;
     ACTIVE.store(true, Relaxed);
     Ok((version, cost))
 }

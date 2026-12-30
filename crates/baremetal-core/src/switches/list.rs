@@ -783,7 +783,7 @@ super::switches! {
     FSR4_BOTH: Bool = "off", Metal, Diagnostic, OnlyOne,
         "Makes the title's own upscale beside FSR 4's, so that both keep their history when AB_SCHEDULE turns FSR4", requires FSR4;
     FSR4_MODEL: String = "auto", Metal, Experimental, Value,
-        "Model of the FSR 4 runtime: lite, lite-rg, full or full-rg; auto is lite below 24 GB, else full";
+        "Model of the FSR 4 runtime: lite, lite-rg, full or full-rg; auto is full on Apple10+ with 24 GB+, else lite";
     CHECK_EARLY: Enum = "0", Metal, Experimental, Value,
         "1 checks a wave's indirect records beside the wave before, where they are final; verify compares (expires 2027-01-25)";
     COMPILE_AGAIN: Bool = "off", Metal, Experimental, OnlyOne,

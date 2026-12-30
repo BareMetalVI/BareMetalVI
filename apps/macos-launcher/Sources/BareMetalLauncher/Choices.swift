@@ -142,7 +142,7 @@ enum Choices {
         // In no preset: by itself the program decides. Fsr4.line says under it what that comes to on this Mac.
         Choice(id: .fsr4, title: "FSR 4", symbol: "wand.and.rays", inPreset: false, options: [
             ChoiceOption(id: "auto", title: "Automatic", gives: "",
-                         more: "FSR 4 enlarges the picture in place of the game's own way. It comes from FSR4Mac 5.3, an app by others that you install yourself in Applications. It is not part of this launcher. The first seconds of a start still use the game's own way, and if anything does not fit, the game goes on with that. It takes about 320 MB of memory. Macs with less than 24 GB get its lighter model. While it is on, the game's settings window cannot open web pages or change the icon. With frame generation it is not tested.",
+                         more: "FSR 4 enlarges the picture in place of the game's own way. It comes from FSR4Mac 5.3, an app by others that you install yourself in Applications. It is not part of this launcher. The first seconds of a start still use the game's own way, and if anything does not fit, the game goes on with that. It takes about 320 MB of memory. Macs before M5, or with less than 24 GB, get its lighter model. While it is on, the game's settings window cannot open web pages or change the icon. With frame generation it is not tested.",
                          measured: "M5 Pro, 48 GB, 4K, our own test build: about 6 ms of graphics time for each frame."),
             ChoiceOption(id: "off", title: "Off", gives: "The game enlarges the picture in its own way.", switches: ["BAREMETAL_FSR4": "0"]),
         ]),

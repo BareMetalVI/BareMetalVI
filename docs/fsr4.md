@@ -5,7 +5,7 @@ Used by itself if the player has installed the runtime, on a run whose title ups
 1. Install a FSR 4 runtime for Mac that hooks MetalFX (FSR4Mac, which brings `libMFXSwitch.dylib`; Apple silicon, macOS 26 or later). It is not ours; its terms are its own.
 2. Start the game: `FSR4Mac.app` is found in `/Applications` and `~/Applications`. `BAREMETAL_FSR4=<folder>` names another place, or the `MFXSwitch` folder alone.
 
-`BAREMETAL_FSR4_MODEL` picks the model: `full`, `full-rg`, `lite` or `lite-rg`. Unset, it is `lite` below 24 GB of memory and `full` from there on. The runtime's makers measured 720p to 1080p on a base M5: 2.5 ms a picture for `lite`, 3.9 ms for `full`. An M4 has no tensor units in its GPU and takes longer; nobody has measured it.
+`BAREMETAL_FSR4_MODEL` picks the model: `full`, `full-rg`, `lite` or `lite-rg`. Unset (`auto`), it is `full` on Apple M5 (`Apple10`) or newer with 24 GB of memory or more, and `lite` otherwise. The runtime's makers measured 720p to 1080p on a base M5: 2.5 ms a picture for `lite`, 3.9 ms for `full`. On an M4 Pro (24 GB, 720p to 1080p) we measured 3.7 ms a picture for `lite` and 7.2 ms for `full`.
 
 macOS refuses the library ("library load disallowed by system policy") as long as it does not trust the downloaded app. Only the player can decide that; we do not work around it.
 
