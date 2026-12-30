@@ -5686,10 +5686,21 @@ fn with_cs<R>(
         io: StageIo::Cs(ComputeIo { rsrc2: u32::from(lds) << 15 | 5 << 1, threads: [threads, 1, 1] }),
         code: bytes_of(words),
     };
-    let p = ir::build(&native.code, wave64, native.vgprs)?;
+    with_native(&native, f)
+}
+
+/// [`with_cs`] of a program built by the caller.
+#[allow(clippy::type_complexity)]
+fn with_native<R>(
+    native: &NativeProgram,
+    f: impl FnOnce(
+        &Container, &NativeProgram, &ir::Program, &structure::Structured, &io::Io, &resource::Resources, Options,
+    ) -> Result<R, ShaderError>,
+) -> Result<R, ShaderError> {
+    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    let io = io::raise(&p, &native)?;
+    let io = io::raise(&p, native)?;
     let mut empty = b"DXBC".to_vec();
     empty.extend([0; 16]);
     empty.extend([1, 0, 0, 0]);
@@ -5697,7 +5708,7 @@ fn with_cs<R>(
     empty.extend(0u32.to_le_bytes());
     let c = Container::parse(&empty)?;
     let options = Options { wave32_host: true, ..Options::default() };
-    f(&c, &native, &p, &st, &io, &res, options)
+    f(&c, native, &p, &st, &io, &res, options)
 }
 
 /// Each lane writes its id to LDS at `4 * id` and stores the word at `4 * id + 4`: in a group of
@@ -5835,6 +5846,67 @@ fn bit_512_takes_the_program_with_fewer_barriers_of_the_two() {
     super::lower::SHADER_OPT_BITS.set(None);
     assert_eq!(got.unwrap().dxil, want);
     assert_eq!(barriers, f.min(l), "the count read is the returned program's");
+}
+
+mod lds_atomic_cases {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lds_atomic_cases.rs"));
+}
+
+/// A group of four console waves whose lanes take units from shared pools by `ds_cmpst_rtn_b32` in
+/// a loop, tried again after a failure ([`lds_atomic_cases::POOLS`]): the paired form comes first
+/// ([`super::paired_first`]) and has the title's two group barriers besides its fences, where the
+/// schedule meets at a group barrier for every exchange, on every turn. Without a loop the
+/// program keeps the schedule, and so does one that waits for a lock, or that writes global memory,
+/// which the paired form's title barriers would not order.
+#[test]
+fn atomics_in_a_loop_no_wave_waits_in_take_the_paired_form_before_the_schedule() {
+    use crate::native::{ResourceType, UsedResource};
+    use lds_atomic_cases::POOLS;
+    let translate = |words: &[u32], paired_waves: bool, no_comm_waves: bool| {
+        let view = RootParam { root: RootType::Descriptor, ..root_const(4, 2) };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![root_const(0, 4), RootParam { slot: 1, ..view }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav, root: RootType::Descriptor, table_offset_dwords: 0,
+                lower_bound: 0, stride: 0, dwords: 2, user_data: 4, slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 6 << 1, threads: [256, 1, 1] }),
+            code: bytes_of(words),
+        };
+        super::counting_barriers(|| {
+            with_native(&native, |c, native, p, st, io, res, options| {
+                super::emit_with(c, native, p, st, io, res, Options { paired_waves, no_comm_waves, ..options })
+            })
+        })
+    };
+    let choice = |words: &[u32]| {
+        let (host, barriers) = translate(words, true, false);
+        let (schedule, scheduled) = translate(words, false, false);
+        let (paired, _) = translate(words, true, true);
+        let (host, schedule, paired) = (host.unwrap().dxil, schedule.unwrap().dxil, paired.unwrap().dxil);
+        assert!(schedule != paired, "two forms");
+        assert!(host == schedule || host == paired);
+        (host == paired, barriers.unwrap(), scheduled.unwrap())
+    };
+    let with = |at: u32, to: &[u32]| {
+        let mut words = POOLS;
+        let at = words.iter().position(|&w| w == at).unwrap();
+        words[at..at + to.len()].copy_from_slice(to);
+        words
+    };
+    let (paired, barriers, scheduled) = choice(&POOLS);
+    assert!(paired, "the paired form comes first");
+    assert!(barriers < scheduled, "{barriers} barriers and fences, {scheduled} in the schedule");
+    let mut once = with(0xBF89_FFF6, &[0xBF80_0000]); // s_nop 0
+    *once.iter_mut().find(|w| **w == 0xBF89_FFE8).unwrap() = 0xBF80_0000;
+    assert!(!choice(&once).0, "no loop");
+    // ds_cmpst_rtn_b32 v8, v2, v4, v7: v4 does not come from the word
+    assert!(!choice(&with(0x0807_0602, &[0x0807_0402])).0, "a swap that waits for a number");
+    // global_store_dwordx2 v3, v[6:7], s[2:3]
+    assert!(!choice(&with(0xE074_1000, &[0xDC74_8000, 0x0002_0603])).0, "a store to global memory");
 }
 
 /// Lanes below 40 read lane 35 and `exec_hi` as data behind an EXEC branch (`lockstep.rs`): the

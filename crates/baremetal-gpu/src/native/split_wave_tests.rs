@@ -2740,8 +2740,8 @@ fn a_group_sharing_lds_takes_the_paired_form_before_the_communicating_schedule()
 }
 
 /// [`first_lane_after_lds_in_four_waves`] with an atomic before its store: a program with an
-/// atomic keeps the communicating schedule (`emit::paired_first`), whose atomics the Metal tests
-/// cover in groups of several waves. Both forms take each program, so the choice is the gate's.
+/// atomic and no loop keeps the communicating schedule (`emit::paired_first`; `lds_atomic_tests`
+/// has one with a loop). Both forms take each program, so the choice is the gate's.
 #[test]
 fn a_group_sharing_lds_with_an_atomic_keeps_the_communicating_schedule() {
     let atomics: [(&str, [u32; 4]); 2] = [
