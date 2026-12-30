@@ -431,7 +431,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | [`BAREMETAL_AB_SCHEDULE`](#baremetal_ab_schedule) | string | unset | value | diagnostic | Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file |
 | `BAREMETAL_FSR4` | string | unset | value | experimental | FSR 4 runtime in place of the title's upscaler: its folder, or 0 for none; unset takes an installed FSR4Mac |
 | `BAREMETAL_FSR4_BOTH` | bool | off | only 1 | diagnostic | Makes the title's own upscale beside FSR 4's, so that both keep their history when AB_SCHEDULE turns FSR4 (needs `BAREMETAL_FSR4`) |
-| `BAREMETAL_FSR4_MODEL` | string | auto | value | experimental | Model of the FSR 4 runtime: lite, lite-rg, full or full-rg; auto is lite below 24 GB, else full |
+| `BAREMETAL_FSR4_MODEL` | string | auto | value | experimental | Model of the FSR 4 runtime: lite, lite-rg, full or full-rg; auto is full on Apple10+ with 24 GB+, else lite |
 | `BAREMETAL_CHECK_EARLY` | enum | 0 | value | experimental | 1 checks a wave's indirect records beside the wave before, where they are final; verify compares (expires 2027-01-25) |
 | `BAREMETAL_COMPILE_AGAIN` | bool | off | only 1 | experimental | 1: a pipeline that compiles for over 60 s is used once it is made, not refused for the whole run (expires 2027-01-26) |
 | `BAREMETAL_COMPUTE_BARRIER_AFTER` | list | off | value | experimental | Own compute barriers only after listed programs, no range analysis: 1 or hashes (#526, expires 14 days after merge) (needs `BAREMETAL_COMPUTE_BUFFER_BARRIERS`) |

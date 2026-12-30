@@ -112,8 +112,16 @@ fn a_runtime_that_takes_the_program_down_is_left_alone() {
     tries.begin().unwrap();
     assert!(roomy(16 << 30) && !roomy(8 << 30));
     assert_eq!(
-        [16, 18, 24].map(|gb| model_for(gb << 30)),
-        ["lite", "lite", "full"]
+        [16, 24, 64].map(|gb| model_for(gb << 30, false)),
+        ["lite", "lite", "lite"]
+    );
+    assert_eq!(
+        [16, 18, (24 << 30) - 1].map(|bytes| model_for(bytes, true)),
+        ["lite", "lite", "lite"]
+    );
+    assert_eq!(
+        [24, 48].map(|gb| model_for(gb << 30, true)),
+        ["full", "full"]
     );
     assert!(installed(None).is_none_or(|app| app.starts_with("/Applications")));
     std::fs::create_dir_all(folder.path().join("Applications/FSR4Mac.app")).unwrap();
