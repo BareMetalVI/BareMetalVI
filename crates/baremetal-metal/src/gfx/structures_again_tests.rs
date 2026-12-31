@@ -152,6 +152,8 @@ fn what_the_title_has_given_up_goes_ahead_of_what_it_still_has() {
         (20..39).for_each(|k| _ = header(k, 2));
         on_with(4);
         assert_eq!(left().len(), 40, "there is room");
+        let stale: u64 = (20..39).map(|k| s().map[&home(&b, k)].object.bytes).sum();
+        assert_eq!(s().marks.stale, stale, "and the log tells what they hold");
         for _ in 0..4 {
             // They go while more than three quarters of this is held, and nothing else does.
             let held = s().held();
@@ -171,6 +173,7 @@ fn what_the_title_has_given_up_goes_ahead_of_what_it_still_has() {
             (c.given_up, c.evicted, c.unbuilt, c.words_changed),
             (19, 0, 0, 0)
         );
+        assert_eq!(s().marks.stale, 0);
         // Other words on a level in use are no proof that they are not its own.
         header(39, 3);
         on_with(4);
@@ -179,6 +182,73 @@ fn what_the_title_has_given_up_goes_ahead_of_what_it_still_has() {
         b.submit(&[name(38..40)]);
         let c = b.counts();
         assert_eq!((c.misread, c.out_gone, c.unbuilt), (1, 1, 1));
+    }
+}
+
+/// While there is room, the log tells what is held of levels given up: each structure once, though
+/// a copy stands beside it, and none that a copy in use still needs.
+#[test]
+fn what_is_held_of_levels_given_up_is_told() {
+    for on in [false, true] {
+        let Some(b) = (if on {
+            bench(false)
+        } else {
+            Bench::with(8 << 20)
+        }) else {
+            return;
+        };
+        let header = |k: u64, word: u32| _ = b.put((4 << 20) + 4096 * k as usize, &[word, 7, 7, 7]);
+        let build = |k: u64| {
+            let vb = b.put(256 * k as usize, &triangle(k as f32));
+            bottom(home(&b, k), 0, vec![geometry([0, 6], 0, 3, 0, vb, 16, 0)])
+        };
+        let copy = |to: u64, from: u64| StructureOp::Copy {
+            dest: home(&b, to),
+            source: home(&b, from),
+        };
+        let builds: Vec<_> = (0..60)
+            .map(build)
+            .chain([copy(60, 0), copy(61, 1)])
+            .collect();
+        b.submit(&builds);
+        (0..62).for_each(|k| header(k, 1));
+        let s = || b.metal.structures().unwrap().borrow();
+        let may_hold = |most: u64| b.metal.structures().unwrap().borrow_mut().most = most;
+        may_hold(u64::MAX);
+        // Two of these calls look at all 62 levels.
+        let on_with = |calls: u64| {
+            let name = |k| instance([4.0 * k as f32, 0.0, 0.0], 100, 0xFF, 0, home(&b, k));
+            let named = top(TOP, vec![name(59), name(60)]);
+            (0..calls).for_each(|_| b.submit(std::slice::from_ref(&named)));
+        };
+        on_with(KEEP + 4);
+        let one = s().map[&home(&b, 0)].object.bytes;
+        assert_eq!(s().marks.stale, 0, "all still stand");
+        header(0, 2);
+        on_with(4);
+        assert_eq!(s().marks.stale, 0, "its copy is in use");
+        header(1, 2);
+        on_with(4);
+        assert_eq!(s().marks.stale, 0, "its copy may be asked for");
+        header(61, 2);
+        (2..50).for_each(|k| header(k, 2));
+        let held = s().held.get();
+        on_with(4);
+        assert_eq!((s().marks.stale, s().held.get()), (49 * one, held));
+        // The title builds there again: what stood there is of use, or gone.
+        b.submit(&[build(2)]);
+        assert_eq!(s().marks.stale, 48 * one);
+        // The call looks at a few and lets go of those. Without the switch it then lets go of all
+        // that it does not name, though the title may ask for them.
+        may_hold(1);
+        on_with(1);
+        assert!(on || s().map.len() <= 4, "{} left", s().map.len());
+        on_with(4);
+        assert_eq!(s().marks.stale, 0, "switch on: {on}");
+        let left = (2..50)
+            .filter(|k| s().map.contains_key(&home(&b, *k)))
+            .count();
+        assert_eq!(left, usize::from(on), "the one built again is young");
     }
 }
 

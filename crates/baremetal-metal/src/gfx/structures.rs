@@ -1641,6 +1641,7 @@ impl Structures {
         tracing::info!(
             structures = self.map.len(),
             held_mb = self.held.get() >> 20,
+            stale_mb = self.marks.stale >> 20,
             spare_mb = spare >> 20,
             copied_mb = self
                 .again

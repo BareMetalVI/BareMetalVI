@@ -30,6 +30,8 @@ struct Mark {
     gone: bool,
     /// The bytes the title gave it, 0 where that is not known.
     room: u64,
+    /// Its part of [`Marks::stale`].
+    stale: u64,
 }
 
 /// Those of the bottom levels, by title address.
@@ -44,6 +46,11 @@ pub(super) struct Marks {
     round: Vec<u64>,
     /// Whether what is laid over a level tells that it was given up.
     pub(super) by_room: bool,
+    /// Bytes still held of levels that the title had given up when each was last looked at.
+    pub(super) stale: u64,
+    /// The levels that stand at several addresses, and how many of these the round under way found
+    /// given up.
+    shared: FastMap<*const Built, usize>,
 }
 
 /// The bytes the title gives the level that `job` builds until it is compacted: what its builder
@@ -76,8 +83,17 @@ impl Marks {
         }
     }
 
+    /// The level at `at` holds `bytes` for nothing.
+    fn holds_stale(&mut self, at: u64, bytes: u64) {
+        if let Some(mark) = self.of.get_mut(&at) {
+            self.stale = self.stale - mark.stale + bytes;
+            mark.stale = bytes;
+        }
+    }
+
     /// A level stands at `at` since `call`, or none any more.
     pub(super) fn put(&mut self, at: u64, call: Option<u64>) -> Option<Left> {
+        self.holds_stale(at, 0);
         let mark = call.map(|call| Mark {
             call,
             words: None,
@@ -85,6 +101,7 @@ impl Marks {
             gone: false,
             // One that is updated or built again has the room it had.
             room: self.of.get(&at).map_or(0, |mark| mark.room),
+            stale: 0,
         });
         match mark {
             Some(mark) => self.of.insert(at, mark),
@@ -129,6 +146,7 @@ impl Structures {
         }
         if self.marks.round.is_empty() {
             self.marks.round.extend(self.marks.of.keys());
+            self.marks.shared.clear();
         }
         for _ in 0..LOOKS {
             let Some(at) = self.marks.round.pop() else {
@@ -140,6 +158,7 @@ impl Structures {
             let rests = self.map.get(&at).map(|b| self.calls - b.used.get());
             let in_use = rests.is_some_and(|calls| calls < IN_USE) && !copied;
             let rests = rests.is_none_or(|calls| calls >= KEEP) || copied;
+            self.marks.holds_stale(at, 0);
             if !in_use && !rests || !self.marks.given_up(at, resolve) {
                 continue;
             }
@@ -155,8 +174,29 @@ impl Structures {
                     .and_modify(|mark| mark.words = words);
             } else if self.held() > self.most / 4 * 3 || !self.map.contains_key(&at) {
                 self.give_up(at);
+            } else {
+                let bytes = self.goes_with(at);
+                self.marks.holds_stale(at, bytes);
             }
         }
+    }
+
+    /// The bytes that would go with the level at `at`, which the title has given up: 0 while
+    /// another address has the same level and this round has not found that one given up too.
+    fn goes_with(&mut self, at: u64) -> u64 {
+        let own = |b: &&Rc<Built>| !Rc::ptr_eq(&b.object, &self.stand_in);
+        let Some(built) = self.map.get(&at).filter(own) else {
+            return 0;
+        };
+        let addresses = Rc::strong_count(built);
+        if addresses > 1 {
+            let found = self.marks.shared.entry(Rc::as_ptr(built)).or_default();
+            *found += 1;
+            if *found < addresses {
+                return 0;
+            }
+        }
+        built.object.bytes
     }
 
     /// The title has laid a level of `room` bytes at `at`: those that had the memory go for good, as
@@ -205,7 +245,12 @@ impl Structures {
         let mark = self.marks.of.get(&at).copied();
         self.put(at, None);
         if let Some(mark) = mark {
-            self.marks.of.insert(at, Mark { gone: true, ..mark });
+            let gone = Mark {
+                gone: true,
+                stale: 0,
+                ..mark
+            };
+            self.marks.of.insert(at, gone);
         }
     }
 }
