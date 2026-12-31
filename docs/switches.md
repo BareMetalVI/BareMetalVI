@@ -1249,7 +1249,7 @@ It does not make memory scarce: nothing is refused, compressed or swapped out ea
 - `over_need_mb`: Metal's count and malloc's memory together, above the pretended memory less 5 GB for macOS and other programs. malloc's part is the last walk of `BAREMETAL_TRACE_MEMORY`, or without it what malloc says it holds (3 % more in the title).
 - A warning in words, `a Mac with 16 GB would have refused: ...` or `... holds this so far: ...`: at the start, once a minute and whenever it is 256 MB more, with how many pictures were over and by how much at most. The last one in the log is the verdict.
 
-macOS's footprint is no measure of this: it has a page of title memory once, and only from when the page is first in memory, while Metal counts the whole of every buffer over title memory.
+macOS's footprint is less than this: it has a page of title memory once, and only from when the page is first in memory, while Metal counts the whole of every buffer over title memory.
 
 Limits that are the same on every Mac do not change: 9 GiB of texture copies above which covered ones stay away (`textures/covered.rs`).
 

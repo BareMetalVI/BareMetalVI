@@ -231,7 +231,7 @@ fn plain() -> u64 {
 }
 
 /// The bytes a Mac must hold for this process, Metal's own count and malloc's memory, and Metal's alone. macOS's
-/// footprint is no measure of it: it has a page of title memory once, and only from when the page is first in
+/// footprint is less than it: it has a page of title memory once, and only from when the page is first in
 /// memory, while Metal counts the whole of every buffer over title memory.
 pub(crate) fn used() -> Option<[u64; 2]> {
     use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};

@@ -542,22 +542,36 @@ unsafe impl Sync for PagePool {}
 /// The kernel's page size (16 KiB): pools and their bases are a multiple of it.
 const KERNEL_PAGE: usize = 0x4000;
 
+/// What `make` makes with [`MAP_MEM_LEDGER_TAGGED`], or without it if the kernel refuses that: only the
+/// footprint depends on the flag, the title on the pool. Says so once, on stderr (the run log).
+fn tagged_or_plain<T>(mut make: impl FnMut(i32) -> io::Result<T>) -> io::Result<T> {
+    make(MAP_MEM_LEDGER_TAGGED).or_else(|refused| {
+        let made = make(0)?;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("mem: the footprint counts pool pages once per mapping: {refused}"));
+        Ok(made)
+    })
+}
+
 impl PagePool {
     /// A pool of `len` bytes (rounded up to 16 KiB), zero filled, committed
     /// as it is first touched.
     pub fn new(len: usize) -> io::Result<PagePool> {
-        let mut size = len.next_multiple_of(KERNEL_PAGE) as u64;
-        let mut entry = 0;
-        // SAFETY: creates a new anonymous memory object; out-pointers are locals.
-        check("mach_make_memory_entry_64", unsafe {
-            mach_make_memory_entry_64(
-                task(),
-                &mut size,
-                0,
-                MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED | VM_PROT_READ | VM_PROT_WRITE,
-                &mut entry,
-                0,
-            )
+        let (entry, size) = tagged_or_plain(|tag| {
+            let mut size = len.next_multiple_of(KERNEL_PAGE) as u64;
+            let mut entry = 0;
+            // SAFETY: creates a new anonymous memory object; out-pointers are locals.
+            check("mach_make_memory_entry_64", unsafe {
+                mach_make_memory_entry_64(
+                    task(),
+                    &mut size,
+                    0,
+                    MAP_MEM_NAMED_CREATE | tag | VM_PROT_READ | VM_PROT_WRITE,
+                    &mut entry,
+                    0,
+                )
+            })?;
+            Ok((entry, size))
         })?;
         let mapping = PoolMapping::new(entry, size as usize, MachCleanup, |entry, len| {
             // SAFETY: map the entire new entry anywhere, without replacing a caller's range.
@@ -766,6 +780,23 @@ mod tests {
             *log.0.borrow(),
             [CleanupCall::Unmap(base, len), CleanupCall::Release(42)]
         );
+    }
+
+    /// The first `refusals` tries fail: what comes of it, and the flags tried.
+    fn made_after(refusals: usize) -> (Option<usize>, Vec<i32>) {
+        let mut tried = Vec::new();
+        let made = tagged_or_plain(|tag| {
+            tried.push(tag);
+            if tried.len() > refusals { Ok(tried.len()) } else { Err(io::Error::other("refused")) }
+        });
+        (made.ok(), tried)
+    }
+
+    #[test]
+    fn an_entry_refused_with_the_flag_is_made_without_it() {
+        assert_eq!(made_after(0), (Some(1), vec![MAP_MEM_LEDGER_TAGGED]), "taken: no second one");
+        assert_eq!(made_after(1), (Some(2), vec![MAP_MEM_LEDGER_TAGGED, 0]));
+        assert_eq!(made_after(2), (None, vec![MAP_MEM_LEDGER_TAGGED, 0]), "both refused: an error");
     }
 
     /// A large `Vec` is malloc's (tagged pages): releasing, decommitting or mapping a pool over
