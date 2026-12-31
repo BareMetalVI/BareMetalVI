@@ -42,6 +42,8 @@ mod heap_tests;
 mod held_tests;
 #[path = "hit_shading_tests.rs"]
 mod hit_shading_tests;
+#[path = "lds_atomic_tests.rs"]
+mod lds_atomic_tests;
 #[path = "legacy_fma_tests.rs"]
 mod legacy_fma_tests;
 #[path = "legacy_mul_tests.rs"]

@@ -48,6 +48,17 @@ pub(crate) fn atomic(i: &Inst) -> bool {
                 || matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32" | "ds_nop"))
 }
 
+/// Whether the atomics of `p` let `emit::paired_first` take it: it has none, or it has a loop, where
+/// the schedule pays for its exchanges on every turn, and its atomics are ones on LDS that share
+/// their barrier phases only with loops that end by themselves (`waits.rs`). One with global stores
+/// keeps the schedule, whose title barriers order them as well (`Lower::writes_uavs`).
+pub(crate) fn pairs_atomics(p: &Program, st: &Structured) -> bool {
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    let stores = |i: &Inst| matches!(i.fields, Fields::Flat { .. }) && i.name().contains("store");
+    !insts().any(atomic)
+        || cyclic(p) && !insts().any(stores) && super::waits::no_wave_waits(p, st)
+}
+
 fn lds_memory(i: &Inst) -> bool {
     matches!(i.fields, Fields::Ds { .. })
         && !matches!(i.name(), "ds_swizzle_b32" | "ds_bpermute_b32")

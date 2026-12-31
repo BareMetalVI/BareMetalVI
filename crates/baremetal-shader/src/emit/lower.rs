@@ -37,7 +37,7 @@ mod sample_mask;
 mod console;
 mod lone_skip;
 mod predicate;
-pub(crate) use predicate::{atomic, communicates};
+pub(crate) use predicate::{atomic, communicates, pairs_atomics};
 mod synchronized;
 mod paired;
 mod rect;
@@ -50,6 +50,9 @@ mod fast_math_tests;
 #[cfg(test)]
 mod early_depth_tests;
 mod shader_opt;
+mod waits;
+#[cfg(test)]
+mod waits_tests;
 mod builder;
 pub(in crate::emit) use shader_opt::{every_way, lockstep_first};
 pub use shader_opt::{check_same_lanes, count_outside};

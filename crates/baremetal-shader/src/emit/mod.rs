@@ -1460,11 +1460,13 @@ fn lockstep_wins(lockstep: Option<usize>, chain: Option<usize>) -> bool {
 /// communicating schedule"). The schedule stays the fallback for what the paired form refuses
 /// (a title barrier its waves may reach unevenly, for one).
 ///
-/// Programs with an atomic keep the schedule (`lower::atomic`: buffer, global and image atomics,
-/// and every LDS instruction other than a plain read, write, swizzle or permute, so LDS atomics
-/// such as `ds_add_u32`, `ds_append`/`ds_consume`, GWS and ordered count): no Metal test covers
-/// the paired form's atomics in a group of several console waves yet, and none of them was
-/// measured slow.
+/// A program with an atomic (`lower::atomic`: buffer, global and image atomics, and every LDS
+/// instruction other than a plain read, write, swizzle or permute) keeps the schedule, but for one
+/// shape (`lower::pairs_atomics`): a loop, and atomics on LDS that share their barrier phases only
+/// with loops that end by themselves. World compute `02384a60fda6f2d0`, a heap compactor whose lanes share free
+/// blocks by `ds_cmpst_rtn_b32`, meets at 132 group barriers in the schedule and at the title's 5
+/// in the paired form. Those with LDS atomics and no loop would be right too, but only two of them
+/// were ever measured, at 0.06 ms a frame or less on an M4 Pro.
 fn paired_first(native: &NativeProgram, p: &ir::Program, st: &structure::Structured, options: &Options) -> bool {
     let crate::native::StageIo::Cs(cs) = &native.io else { return false };
     let lanes = cs.threads.iter().product::<u32>();
@@ -1474,7 +1476,7 @@ fn paired_first(native: &NativeProgram, p: &ir::Program, st: &structure::Structu
         && lanes > 64
         && lockstep::fits(native, st, options)
         && lower::communicates(native, p)
-        && !p.blocks.iter().flat_map(|b| &b.insts).any(lower::atomic)
+        && lower::pairs_atomics(p, st)
 }
 
 /// [`emit_kept`] with `options` as they are: [`emit_plain`], then lockstep's swap retry.
