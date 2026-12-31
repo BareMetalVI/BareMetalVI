@@ -12,6 +12,9 @@ const VM_FLAGS_ANYWHERE: i32 = 1;
 const VM_FLAGS_OVERWRITE: i32 = 0x4000;
 const VM_INHERIT_NONE: u32 = 2;
 const MAP_MEM_NAMED_CREATE: i32 = 0x2_0000;
+/// The entry's pages are charged to this process themselves, once each. Without it the kernel charges
+/// every mapping the processor touches them through, and nothing for pages only the GPU touches.
+const MAP_MEM_LEDGER_TAGGED: i32 = 0x2000;
 const VM_REGION_BASIC_INFO_64: i32 = 9;
 const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
 
@@ -551,7 +554,7 @@ impl PagePool {
                 task(),
                 &mut size,
                 0,
-                MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE,
+                MAP_MEM_NAMED_CREATE | MAP_MEM_LEDGER_TAGGED | VM_PROT_READ | VM_PROT_WRITE,
                 &mut entry,
                 0,
             )

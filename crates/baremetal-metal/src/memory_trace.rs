@@ -231,8 +231,8 @@ fn plain() -> u64 {
 }
 
 /// The bytes a Mac must hold for this process, Metal's own count and malloc's memory, and Metal's alone. macOS's
-/// footprint is no measure of it: it leaves out title memory only the GPU has touched, and counts a page twice
-/// that was written through two of its mappings.
+/// footprint is no measure of it: it has a page of title memory once, and only from when the page is first in
+/// memory, while Metal counts the whole of every buffer over title memory.
 pub(crate) fn used() -> Option<[u64; 2]> {
     use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
     static DEVICE: OnceLock<Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLDevice>>>> = OnceLock::new();

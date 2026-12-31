@@ -240,6 +240,32 @@ fn a_pool_maps_over_a_reservation_and_unmaps_again() {
     }
 }
 
+/// The kernel charges the process once for a page of a pool, however many mappings it is used through.
+#[test]
+fn a_pools_pages_count_once_in_the_footprint() {
+    const SIZE: usize = 64 << 20;
+    let pool = PagePool::new(SIZE).unwrap();
+    let base = pool.base().unwrap();
+    // SAFETY: the test owns the view it maps.
+    let view = unsafe { pool.map(0, SIZE, None, Protect::READ_WRITE) }.unwrap();
+    let before = mem::footprint();
+    // SAFETY: both are mappings of all SIZE bytes, which only this test uses.
+    unsafe {
+        base.write_bytes(1, SIZE);
+        view.write_bytes(2, SIZE);
+    }
+    let held = mem::footprint().saturating_sub(before);
+    // The bounds are half a pool from one count and from two: other tests may take memory meanwhile.
+    assert!(
+        (SIZE / 2..SIZE * 3 / 2).contains(&held),
+        "{} MiB for a pool of {}",
+        held >> 20,
+        SIZE >> 20
+    );
+    // SAFETY: mapped above, used no more.
+    unsafe { mem::unmap(view, SIZE) }.unwrap();
+}
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     static mach_task_self_: u32;
