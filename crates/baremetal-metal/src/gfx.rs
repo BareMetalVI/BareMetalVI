@@ -4528,6 +4528,10 @@ impl crate::metal::Compiler {
 
     /// Both described and guessed mesh stages use the reflected mesh path on this thread.
     pub(crate) fn render(&self, d: &RenderPipelineDesc<'_>) -> Result<(RenderState, Option<MeshDispatch>), String> {
+        crate::archive::settle(|| self.load_render(d))
+    }
+
+    fn load_render(&self, d: &RenderPipelineDesc<'_>) -> Result<(RenderState, Option<MeshDispatch>), String> {
         let stages = select_render_stages(d, self.msc.target_key(), crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
         let (pso, mesh) = match stages {
             RenderStages::Mesh(ms) => {
