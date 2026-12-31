@@ -267,6 +267,7 @@ if [[ -n "$hardware_rays" ]]; then
   # shortcut: LOST_WRAPS leaves the entries that SLOT_RUNS wrote; more goes back once it knows them.
   if (( ram_bytes >= 24 * 1073741824 && ram_bytes < 32 * 1073741824 )); then
     settings+=(BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2
+      BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1 BAREMETAL_FRESH_PAGES=1 BAREMETAL_MIRROR_INDEX_TRIM=1
       BAREMETAL_TRACE_FRAME_TIME=3)
   fi
   preset "--hardware-rays" "${settings[@]}"
