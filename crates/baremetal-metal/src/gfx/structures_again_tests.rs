@@ -290,6 +290,59 @@ fn a_mac_with_more_memory_keeps_no_more_of_what_was_given_up() {
     assert_eq!(left_with(1500), [false, true, true]);
 }
 
+/// Up to a Mac's own limit a level goes only when a second round finds it given up, and nothing has
+/// named it in between; past that limit it goes when the first does.
+#[test]
+fn a_level_named_between_two_looks_stays() {
+    let Some(b) = bench(false) else { return };
+    let header = |k: u64, word: u32| _ = b.put((4 << 20) + 4096 * k as usize, &[word, 7, 7, 7]);
+    let builds = (0..5).map(|k: u64| {
+        let vb = b.put(256 * k as usize, &triangle(k as f32));
+        bottom(home(&b, k), 0, vec![geometry([0, 6], 0, 3, 0, vb, 16, 0)])
+    });
+    // One that was copied may go however lately it was named.
+    let copy = StructureOp::Copy {
+        dest: home(&b, 5),
+        source: home(&b, 1),
+    };
+    b.submit(&builds.chain([copy]).collect::<Vec<_>>());
+    (0..6).for_each(|k| header(k, 1));
+    // Each call looks at all six levels: a round of its own.
+    let call_with = |levels: &[u64]| {
+        let of = |&k: &u64| instance([4.0 * k as f32, 0.0, 0.0], 100, 0xFF, 0, home(&b, k));
+        b.submit(&[top(TOP, levels.iter().map(of).collect())]);
+    };
+    let s = || b.metal.structures().unwrap().borrow_mut();
+    let own = s().held.get();
+    // As if others took as much, on a Mac of 48 GB.
+    let hold = |mb: u64| s().held.set(own + (mb << 20));
+    s().most = held_most(38_338 << 20) / 2;
+    hold(510);
+    let left = || {
+        let s = s();
+        let stands = |k: &u64| s.map.contains_key(&home(&b, *k));
+        (0..6).filter(stands).collect::<Vec<_>>()
+    };
+    (0..KEEP).for_each(|_| call_with(&[4]));
+    [0, 1, 2].iter().for_each(|&k| header(k, 2));
+    call_with(&[4]);
+    assert_eq!(left(), [0, 1, 2, 3, 4, 5], "found once");
+    call_with(&[1, 2, 4]);
+    assert_eq!(left(), [1, 2, 3, 4, 5], "found twice, and not named");
+    let hits = met(&b, [1, 2]);
+    assert!(hits.iter().all(|h| *h != MISS), "{hits:?}");
+    call_with(&[4]);
+    assert_eq!(left(), [2, 3, 4, 5], "twice since it was named");
+    call_with(&[4]);
+    assert_eq!(left(), [2, 3, 4, 5], "in use, whatever its words are");
+    hold(1600);
+    header(3, 2);
+    call_with(&[4]);
+    assert_eq!(left(), [2, 4, 5], "past its own limit");
+    let c = b.counts();
+    assert_eq!((c.misread, c.out_gone, c.unbuilt), (0, 0, 0));
+}
+
 /// What would have been missing had it gone when it was found given up: levels that a top level
 /// names all the same.
 #[test]
@@ -322,7 +375,11 @@ fn levels_found_given_up_and_named_again_are_told() {
     on_with(KEEP);
     (0..5).for_each(|k| header(k, 2));
     on_with(1);
-    assert_eq!(told(), ((0, 0, 0), 0, 4), "found once; a copy of 0 is in use");
+    assert_eq!(
+        told(),
+        ((0, 0, 0), 0, 4),
+        "found once; a copy of 0 is in use"
+    );
     b.submit(&[name(&[(1, 0xFF)])]);
     assert_eq!(told(), ((1, 0, 0), 1, 3), "named after the first round");
     on_with(1);

@@ -83,13 +83,14 @@ pub(super) fn room(job: &Job) -> Option<u64> {
     (kind == ALLOW_COMPACTION).then(|| bytes.next_multiple_of(1024))
 }
 
-/// Bytes of structures past which those go that the title has given up, where `most` may be held:
-/// three quarters of that, and on no Mac more than on one of 16 GB, whose `most` is as
-/// [`again::Again::most_of`] has it. No ray asks for them any more, so a larger Mac gains nothing by
-/// keeping them.
-fn stale_most(most: u64) -> u64 {
+/// Bytes of structures past which one goes that was found given up, where `most` may be held: three
+/// quarters of that. If an earlier round had found it so `again`, and nothing has named it since,
+/// then it goes on no Mac later than on one of 16 GB. The first look alone is not always right: a
+/// top level named 3 of 82,177 once more after they had gone (the log in #1191).
+fn stale_most(most: u64, again: bool) -> u64 {
     let small = again::Again::most_of(held_most(working_set(16 << 30)));
-    most.min(small) / 4 * 3
+    let most = if again { most.min(small) } else { most };
+    most / 4 * 3
 }
 
 fn first_words(at: u64, resolve: &mut Resolve<'_>) -> Option<[u32; 4]> {
@@ -183,7 +184,6 @@ impl Structures {
             self.marks.round.extend(self.marks.of.keys());
             self.marks.shared.clear();
         }
-        let most = stale_most(self.most);
         for _ in 0..LOOKS {
             let Some(at) = self.marks.round.pop() else {
                 break;
@@ -208,7 +208,9 @@ impl Structures {
                     .of
                     .entry(at)
                     .and_modify(|mark| mark.words = words);
-            } else if self.held() > most || !self.map.contains_key(&at) {
+            } else if self.held() > stale_most(self.most, before.is_some())
+                || !self.map.contains_key(&at)
+            {
                 self.give_up(at);
             } else {
                 let found = Found {
@@ -308,10 +310,10 @@ mod tests {
 
     /// By what Metal recommends to hold on Macs of 16, 24, 36 and 48 GB, with
     /// `BAREMETAL_METAL_RT_LET_GO=1` and without it: the MiB that three quarters of a Mac's own
-    /// limit are, and those kept.
+    /// limit are, and those past which one goes that two rounds have found given up.
     #[test]
     fn no_mac_keeps_more_of_what_was_given_up_than_one_of_16_gb() {
-        let of = |most: u64| [most / 4 * 3, stale_most(most)].map(|bytes| bytes >> 20);
+        let of = |most: u64| [false, true].map(|again| stale_most(most, again) >> 20);
         let half = again::Again::most_of;
         let sets = [12_124, 18_186, 28_753, 38_338].map(|mib: u64| held_most(mib << 20));
         assert_eq!(
