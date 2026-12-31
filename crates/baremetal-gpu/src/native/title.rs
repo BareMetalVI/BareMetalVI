@@ -179,8 +179,9 @@ pub struct Stats {
 
 /// Why a mesh dispatch could not be recorded. Retained in the pipeline cache so every
 /// attempted dispatch is counted, while shader diagnostics are emitted only once.
+/// `Crashed`: Metal's compiler crashed on it, in this run or an earlier one.
 #[derive(Clone, Copy, Debug)]
-pub enum MeshRefusal { OverLimit, ConversionFailed, NoPipeline }
+pub enum MeshRefusal { OverLimit, ConversionFailed, Crashed, NoPipeline }
 
 /// What a title pipeline object became on the host.
 pub enum Pipe<B: GraphicsBackend> {
@@ -198,6 +199,15 @@ pub enum Pipe<B: GraphicsBackend> {
     /// No pipeline, for the reason given (a [`why`] constant); work using it is dropped. The
     /// details (which shader, what the translator said) are logged once where it was refused.
     Refused(&'static str),
+}
+
+impl<B: GraphicsBackend> Pipe<B> {
+    /// Whether Metal's compiler crashed on a mesh program and its pixel program, which it may not
+    /// without the inexact maths (`Options::exact_maths`).
+    #[cfg(target_os = "macos")]
+    pub(super) fn wants_exact_maths(&self) -> bool {
+        matches!(self, Pipe::MeshRefused(MeshRefusal::Crashed))
+    }
 }
 
 /// Why a title pipeline has no host pipeline: the reasons of [`Pipe::Refused`], each logged once

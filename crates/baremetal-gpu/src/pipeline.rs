@@ -355,19 +355,27 @@ pub(crate) struct Linked {
     pub fit: baremetal_shader::emit::Fitted,
 }
 
-/// What a linked translation is kept by: the content of the mesh and of the pixel container.
+/// What a linked translation is kept by: the content of the mesh and of the pixel container, and
+/// whether its maths are exact.
 #[cfg(target_os = "macos")]
-type LinkKey = ([u8; 32], Option<[u8; 32]>);
+type LinkKey = ([u8; 32], Option<[u8; 32]>, bool);
 
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn link_key(mesh: &[u8], pixel: Option<&[u8]>) -> LinkKey {
-    (*blake3::hash(mesh).as_bytes(), pixel.map(|p| *blake3::hash(p).as_bytes()))
+    (*blake3::hash(mesh).as_bytes(), pixel.map(|p| *blake3::hash(p).as_bytes()), false)
+}
+
+/// Has [`Shader::native_linked`] give `linked` for the pair, with the inexact maths.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn keep_linked_for_test(mesh: &Shader, pixel: &Shader, linked: Linked) {
+    let slot = Arc::new(OnceLock::from(Ok(linked)));
+    linked_slots().lock().unwrap().insert(mesh.linked_key(Some(pixel), false), slot);
 }
 
 /// The mesh and pixel containers linked, the mesh program made to fit Metal's limit if `fit`.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn link(mesh: &[u8], pixel: Option<&[u8]>, fit: bool) -> Result<Linked, String> {
-    link_fitted(mesh, pixel, fit, linked_options(pixel)).map(Linked::from_fitted)
+    link_fitted(mesh, pixel, fit, linked_options(pixel, false)).map(Linked::from_fitted)
 }
 
 #[cfg(target_os = "macos")]
@@ -392,6 +400,11 @@ fn link_fitted(
 
 #[cfg(target_os = "macos")]
 impl Linked {
+    /// Whether these are the programs of `other`, so Metal makes the same of them.
+    pub(crate) fn same(&self, other: &Linked) -> bool {
+        self.passes == other.passes && self.pixel == other.pixel
+    }
+
     fn from_fitted(m: baremetal_shader::emit::FittedMesh) -> Self {
         Self {
             passes: m.passes.into_iter().map(Arc::new).collect(),
@@ -402,8 +415,8 @@ impl Linked {
 }
 
 #[cfg(target_os = "macos")]
-fn linked_options(pixel: Option<&[u8]>) -> baremetal_shader::emit::Options {
-    let options = crate::native::shaders::options();
+fn linked_options(pixel: Option<&[u8]>, exact_maths: bool) -> baremetal_shader::emit::Options {
+    let options = baremetal_shader::emit::Options { exact_maths, ..crate::native::shaders::options() };
     pixel.map_or(options, |pixel| crate::native::exposure::configure(pixel, options))
 }
 
@@ -414,10 +427,10 @@ fn linked_settings(options: &baremetal_shader::emit::Options, fit: bool) -> Stri
 
 /// [`crate::native::shaders::link`]: whether the linked cache held `(mesh, pixel)` already, and the
 /// linked programs (`None` for a refusal, which is cached as well). What the cache does not hold is
-/// linked into it if `make`.
+/// linked into it if `make`. `exact_maths`: as for [`Shader::native_linked`].
 #[cfg(target_os = "macos")]
-pub(crate) fn link_cached(mesh: &[u8], pixel: Option<&[u8]>, make: bool) -> (bool, Option<Linked>) {
-    let options = linked_options(pixel);
+pub(crate) fn link_cached(mesh: &[u8], pixel: Option<&[u8]>, exact_maths: bool, make: bool) -> (bool, Option<Linked>) {
+    let options = linked_options(pixel, exact_maths);
     let fit = crate::native::shaders::mesh_fit();
     let settings = linked_settings(&options, fit);
     let cached = crate::linked_cache::present(mesh, pixel, &settings);
@@ -439,22 +452,22 @@ fn linked_slots() -> &'static LinkedMap {
 
 #[cfg(target_os = "macos")]
 impl Shader {
-    fn linked_key(&self, pixel: Option<&Shader>) -> LinkKey {
-        (self.digest, pixel.map(|shader| shader.digest))
+    fn linked_key(&self, pixel: Option<&Shader>, exact_maths: bool) -> LinkKey {
+        (self.digest, pixel.map(|shader| shader.digest), exact_maths)
     }
 
     /// A linked result already in memory, including a cached refusal.
-    fn linked_in_memory(&self, pixel: Option<&Shader>) -> bool {
+    fn linked_in_memory(&self, pixel: Option<&Shader>, exact_maths: bool) -> bool {
         linked_slots()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&self.linked_key(pixel))
+            .get(&self.linked_key(pixel, exact_maths))
             .is_some_and(|slot| slot.get().is_some())
     }
 
     /// Whether [`Self::native_linked`] already has the result in memory or on disk.
-    pub(crate) fn linked_ready(&self, pixel: Option<&Shader>) -> bool {
-        if self.linked_in_memory(pixel) {
+    pub(crate) fn linked_ready(&self, pixel: Option<&Shader>, exact_maths: bool) -> bool {
+        if self.linked_in_memory(pixel, exact_maths) {
             return true;
         }
         let Ok(mesh) = self.container_again() else { return false };
@@ -462,16 +475,17 @@ impl Shader {
             Ok(ps) => ps,
             Err(_) => return false,
         };
-        let settings = linked_settings(&linked_options(ps.as_deref()), crate::native::shaders::mesh_fit());
+        let settings = linked_settings(&linked_options(ps.as_deref(), exact_maths), crate::native::shaders::mesh_fit());
         crate::linked_cache::present(&mesh, ps.as_deref(), &settings)
     }
 
     /// Link before conversion, with the native page-table layout and wave32 host options, and
     /// make the mesh program fit Metal's mesh output limit (`translate_fitted`; with
     /// `BAREMETAL_MESH_FIT=0` it is left as linked). Kept in memory per `(mesh, pixel)` pair and
-    /// persisted on disk through [`crate::linked_cache`].
-    pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
-        let key = self.linked_key(pixel);
+    /// persisted on disk through [`crate::linked_cache`]. `exact_maths`: without the inexact maths, for
+    /// a pair Metal makes no pipeline of with them.
+    pub(crate) fn native_linked(&self, pixel: Option<&Shader>, exact_maths: bool) -> Result<Linked, String> {
+        let key = self.linked_key(pixel, exact_maths);
         let slot = Arc::clone(
             linked_slots()
                 .lock()
@@ -482,7 +496,7 @@ impl Shader {
         slot.get_or_init(|| {
             let mesh = self.container_again()?;
             let ps = pixel.map(Shader::container_again).transpose()?;
-            let options = linked_options(ps.as_deref());
+            let options = linked_options(ps.as_deref(), exact_maths);
             let fit = crate::native::shaders::mesh_fit();
             let settings = linked_settings(&options, fit);
             crate::native::shaders::keep(&mesh);
@@ -677,7 +691,7 @@ impl Shader {
     pub(crate) fn link_changed(&self, pixel: Option<&Shader>, change: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Option<Linked> {
         let mesh = change(&self.container_again().ok()?)?;
         let pixel = pixel.map(Shader::container_again).transpose().ok()?;
-        link_cached(&mesh, pixel.as_deref(), true).1
+        link_cached(&mesh, pixel.as_deref(), false, true).1
     }
 
     /// Whether [`Self::translate_targets`] would find its translation on disk.
@@ -784,7 +798,7 @@ pub(crate) fn cold_mesh_stages(this: This) -> Option<ColdMeshStages> {
             return None;
         }
         let pixel = p.shaders.iter().find(|stage| stage.stage == "pixel");
-        return (!mesh.linked_in_memory(pixel.map(Arc::as_ref)))
+        return (!mesh.linked_in_memory(pixel.map(Arc::as_ref), false))
             .then(|| ColdMeshStages::Link(mesh.clone(), pixel.cloned()));
     }
     if graphics.is_guessed() {
@@ -832,11 +846,11 @@ fn failed_mesh_link_is_ready_only_for_the_same_stage_pair() {
     let mesh = Shader::for_test("mesh", b"off-lock mesh cache test, non-container");
     let pixel = Shader::for_test("pixel", b"off-lock mesh cache test, pixel");
     let other = Shader::for_test("pixel", b"off-lock mesh cache test, other pixel");
-    assert!(!mesh.linked_in_memory(Some(&pixel)));
-    assert!(mesh.native_linked(Some(&pixel)).is_err());
-    assert!(mesh.linked_in_memory(Some(&pixel)));
-    assert!(!mesh.linked_in_memory(Some(&other)));
-    assert!(!mesh.linked_in_memory(None));
+    assert!(!mesh.linked_in_memory(Some(&pixel), false));
+    assert!(mesh.native_linked(Some(&pixel), false).is_err());
+    assert!(mesh.linked_in_memory(Some(&pixel), false));
+    assert!(!mesh.linked_in_memory(Some(&other), false));
+    assert!(!mesh.linked_in_memory(None, false));
 }
 
 /// Stage names, in description order.

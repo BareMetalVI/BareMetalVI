@@ -1538,7 +1538,7 @@ mod over_limit {
         ps_bytes.extend_from_slice(b"put-off-unique-112");
         let mesh = std::sync::Arc::new(crate::pipeline::Shader::for_test("mesh", &ms_bytes));
         let pixel = std::sync::Arc::new(crate::pipeline::Shader::for_test("pixel", &ps_bytes));
-        assert!(!mesh.linked_ready(Some(&pixel)));
+        assert!(!mesh.linked_ready(Some(&pixel), false));
 
         let state = Graphics::guess_base().for_draw(vec![Format::Rgba32Float], None, vec![], &[], false);
         let first = crate::native::glue::with_spent_frame_budget(|| {
@@ -1556,7 +1556,7 @@ mod over_limit {
         assert_eq!((t.shaders.put_off, t.shaders.refusals()), (1, 0));
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !mesh.linked_ready(Some(&pixel)) {
+        while !mesh.linked_ready(Some(&pixel), false) {
             assert!(std::time::Instant::now() < deadline, "background linked translation timed out");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

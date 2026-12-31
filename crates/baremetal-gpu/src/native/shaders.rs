@@ -377,7 +377,7 @@ pub fn linked_pairs() -> Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> {
 /// was made (a refusal is cached too, and is `false`).
 #[cfg(target_os = "macos")]
 pub fn link(mesh: &[u8], pixel: Option<&[u8]>) -> (bool, bool) {
-    let (cached, linked) = crate::pipeline::link_cached(mesh, pixel, true);
+    let (cached, linked) = crate::pipeline::link_cached(mesh, pixel, false, true);
     (cached, linked.is_some())
 }
 
@@ -1295,9 +1295,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 })))
             }
             Err(e) => {
+                #[cfg(all(test, target_os = "macos"))]
+                let e = FAULT.get().map_or(e, str::to_owned);
                 #[cfg(target_os = "macos")]
                 self.compile_failed(name, &e);
                 self.shaders.refuse(name, format!("conversion: {e}"));
+                #[cfg(target_os = "macos")]
+                if mesh && (baremetal_metal::is_compiler_crash(&e) || e.contains(baremetal_metal::gfx::CRASHED_EARLIER)) {
+                    return Pipe::MeshRefused(MeshRefusal::Crashed);
+                }
                 failed(why::CONVERSION)
             }
         }
@@ -1334,6 +1340,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(crate) fn compile_failed(&mut self, name: &str, error: &str) {
         super::glue::compile_failed(name, error);
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    /// What Metal says, for a test, of each render pipeline that this thread makes and that fails.
+    pub(crate) static FAULT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

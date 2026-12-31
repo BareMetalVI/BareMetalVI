@@ -5669,6 +5669,31 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
     made
 }
 
+/// The programs of `mesh` and `pixel` linked (`Shader::native_linked`); `None` past the frame's
+/// budget, where a thread of their own translates them for a later draw. Those with exact maths
+/// always are: they are a second translation for the same draw.
+fn linked_or_put_off(
+    t: &mut MetalTitle,
+    mesh: &Arc<crate::pipeline::Shader>,
+    pixel: &Option<Arc<crate::pipeline::Shader>>,
+    exact_maths: bool,
+) -> Option<Result<crate::pipeline::Linked, String>> {
+    if (!exact_maths && !frame_left().is_zero()) || mesh.linked_ready(pixel.as_deref(), exact_maths) {
+        return Some(mesh.native_linked(pixel.as_deref(), exact_maths));
+    }
+    let (mesh, pixel) = (Arc::clone(mesh), pixel.clone());
+    let kind = if exact_maths { "linked with exact maths" } else { "linked" };
+    let label = match &pixel {
+        Some(p) => format!("{} {} {kind}", mesh.hash, p.hash),
+        None => format!("{} {kind}", mesh.hash),
+    };
+    put_off(label, move || {
+        let _ = mesh.native_linked(pixel.as_deref(), exact_maths);
+    });
+    t.shaders.put_off += 1;
+    None
+}
+
 fn make_host_pipe(
     t: &mut MetalTitle,
     stages: Vec<(&'static str, Arc<crate::pipeline::Shader>)>,
@@ -5690,21 +5715,22 @@ fn make_host_pipe(
         }
         let pixel_arc = stages.iter().find(|s| s.0 == "pixel").map(|s| Arc::clone(&s.1));
         let pixel = pixel_arc.as_deref();
-        if frame_left().is_zero() && !mesh.linked_ready(pixel) {
-            let mesh = Arc::clone(mesh);
-            let label = match &pixel_arc {
-                Some(p) => format!("{} {} linked", mesh.hash, p.hash),
-                None => format!("{} linked", mesh.hash),
-            };
-            put_off(label, move || {
-                let _ = mesh.native_linked(pixel_arc.as_deref());
-            });
-            t.shaders.put_off += 1;
+        let Some(linked) = linked_or_put_off(t, mesh, &pixel_arc, false) else {
             return Pipe::Refused(why::PUT_OFF_TRANSLATION);
-        }
-        return match (graphics.as_ref(), mesh.native_linked(pixel)) {
-            (Some(g), Ok(linked)) => {
-                let made = linked_pipe(t, &linked, g, &format!("mesh {}", mesh.hash));
+        };
+        return match (graphics.as_ref(), linked) {
+            (Some(g), Ok(mut linked)) => {
+                let name = format!("mesh {}", mesh.hash);
+                let mut made = linked_pipe(t, &linked, g, &name);
+                if made.wants_exact_maths() {
+                    let Some(exact) = linked_or_put_off(t, mesh, &pixel_arc, true) else {
+                        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+                    };
+                    if let Some(exact) = exact.ok().filter(|exact| !exact.same(&linked)) {
+                        made = linked_pipe(t, &exact, g, &name);
+                        linked = exact;
+                    }
+                }
                 super::whole_wires::pair(t, mesh, pixel, &linked, g, &made);
                 made
             }
@@ -6248,7 +6274,7 @@ pub(crate) static MESH_DROPPED: [std::sync::atomic::AtomicU64; 2] = [const { std
 pub(crate) fn refuse_mesh(reason: super::title::MeshRefusal, indirect: bool) {
     MESH_DROPPED[usize::from(indirect)].fetch_add(1, Ordering::Relaxed);
     use super::title::MeshRefusal::*;
-    let i = match reason { OverLimit => 1, ConversionFailed => 2, NoPipeline => 3 };
+    let i = match reason { OverLimit => 1, ConversionFailed | Crashed => 2, NoPipeline => 3 };
     MESH_COUNTS[i].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -6453,7 +6479,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         match preparation {
             MeshPreparation::Link(mesh, pixel) => {
                 let _timed = Timer::counted(Metric::PipeOfflock, Metric::PipeOfflocks);
-                let _ = mesh.native_linked(pixel.as_deref());
+                let _ = mesh.native_linked(pixel.as_deref(), false);
             }
             MeshPreparation::Cold(work) => run_cold_work(work),
             MeshPreparation::Metal(wait) => {

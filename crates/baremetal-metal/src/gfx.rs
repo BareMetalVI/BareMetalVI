@@ -4460,15 +4460,17 @@ enum RenderStages<'a, V> {
     Mesh(MeshPipelineDesc<'a>),
 }
 
+/// Why a pipeline that crashed Metal's compiler is not compiled again ([`crate::disk::remember_crash`]).
+pub const CRASHED_EARLIER: &str = "Metal's compiler crashed on it on an earlier run";
+
 fn select_render_stages<'a, V>(
     d: &RenderPipelineDesc<'a>,
     target: Option<&str>,
     crashed: impl Fn(&[u8]) -> bool,
     vertex_stage: impl FnOnce() -> Result<(i32, V), String>,
 ) -> Result<RenderStages<'a, V>, String> {
-    let refusal = "Metal's compiler crashed on it on an earlier run";
     if d.mesh.is_none() && crashed(crash_key(d, target).as_bytes()) {
-        return Err(refusal.into());
+        return Err(CRASHED_EARLIER.into());
     }
     // A mesh producer can also arrive in the vertex slot when its source program exports
     // primitives. The converter reports the actual stage.
@@ -4492,7 +4494,7 @@ fn select_render_stages<'a, V>(
         .chain(mesh.more.iter().map(Vec::as_slice))
         .any(|pass| crashed(mesh_crash_key(d, &MeshPipelineDesc { mesh: pass, ..mesh }, target).as_bytes()))
     {
-        return Err(refusal.into());
+        return Err(CRASHED_EARLIER.into());
     }
     Ok(RenderStages::Mesh(mesh))
 }
