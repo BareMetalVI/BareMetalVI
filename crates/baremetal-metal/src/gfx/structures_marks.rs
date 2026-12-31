@@ -85,10 +85,10 @@ pub(super) fn room(job: &Job) -> Option<u64> {
 
 /// Bytes of structures past which those go that the title has given up, where `most` may be held:
 /// three quarters of that, and on no Mac more than on one of 16 GB, whose `most` is as
-/// [`again::Again::most`] has it. No ray asks for them any more, so a larger Mac gains nothing by
+/// [`again::Again::most_of`] has it. No ray asks for them any more, so a larger Mac gains nothing by
 /// keeping them.
 fn stale_most(most: u64) -> u64 {
-    let small = held_most(working_set(16 << 30)) / 2;
+    let small = again::Again::most_of(held_most(working_set(16 << 30)));
     most.min(small) / 4 * 3
 }
 
@@ -312,9 +312,10 @@ mod tests {
     #[test]
     fn no_mac_keeps_more_of_what_was_given_up_than_one_of_16_gb() {
         let of = |most: u64| [most / 4 * 3, stale_most(most)].map(|bytes| bytes >> 20);
+        let half = again::Again::most_of;
         let sets = [12_124, 18_186, 28_753, 38_338].map(|mib: u64| held_most(mib << 20));
         assert_eq!(
-            sets.map(|most| of(most / 2)),
+            sets.map(|most| of(half(most))),
             [[505, 505], [757, 505], [1198, 505], [1536, 505]]
         );
         assert_eq!(
@@ -322,7 +323,7 @@ mod tests {
             [[1010, 505], [1515, 505], [2396, 505], [3072, 505]]
         );
         // One that may hold less keeps what it did.
-        assert_eq!(of(held_most(working_set(8 << 30)) / 2), [252, 252]);
+        assert_eq!(of(half(held_most(working_set(8 << 30)))), [252, 252]);
     }
 
     /// As far apart as the title puts levels that it builds one after the other.

@@ -206,7 +206,12 @@ impl Again {
 
     /// Bytes of structures kept while others can go: half of the limit, as what goes comes back.
     pub(super) fn most(&self) -> u64 {
-        self.limit / 2
+        Again::most_of(self.limit)
+    }
+
+    /// The same for a Mac with this `limit`.
+    pub(super) fn most_of(limit: u64) -> u64 {
+        limit / 2
     }
 
     /// `at` names something else from here on.
