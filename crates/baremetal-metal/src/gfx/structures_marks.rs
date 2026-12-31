@@ -9,6 +9,7 @@
 
 use super::*;
 use baremetal_backend::structures::{ALLOW_COMPACTION, MINIMIZE_MEMORY};
+use baremetal_core::pretend::working_set;
 use std::collections::BTreeMap;
 
 /// Calls for which a structure stays after it was built or named, whatever is held: some tens of
@@ -65,6 +66,15 @@ pub(super) fn room(job: &Job) -> Option<u64> {
     let nodes = n + 2 * n.saturating_sub(1).max(1) + 2;
     let bytes = 64 * nodes + (4 * nodes + 64).next_multiple_of(64);
     (kind == ALLOW_COMPACTION).then(|| bytes.next_multiple_of(1024))
+}
+
+/// Bytes of structures past which those go that the title has given up, where `most` may be held:
+/// three quarters of that, and on no Mac more than on one of 16 GB, whose `most` is as
+/// [`again::Again::most`] has it. No ray asks for them any more, so a larger Mac gains nothing by
+/// keeping them.
+fn stale_most(most: u64) -> u64 {
+    let small = held_most(working_set(16 << 30)) / 2;
+    most.min(small) / 4 * 3
 }
 
 fn first_words(at: u64, resolve: &mut Resolve<'_>) -> Option<[u32; 4]> {
@@ -135,8 +145,8 @@ impl Marks {
 }
 
 impl Structures {
-    /// Whether the title has given up a few of the levels, which then go once three quarters of
-    /// what may be held is.
+    /// Whether the title has given up a few of the levels, which then go once more than
+    /// [`stale_most`] is held.
     pub(super) fn look(&mut self, resolve: &mut Resolve<'_>) {
         let _cpu = Timer::new(Metric::RtAgainCpu);
         for (at, call) in std::mem::take(&mut self.marks.settled) {
@@ -148,6 +158,7 @@ impl Structures {
             self.marks.round.extend(self.marks.of.keys());
             self.marks.shared.clear();
         }
+        let most = stale_most(self.most);
         for _ in 0..LOOKS {
             let Some(at) = self.marks.round.pop() else {
                 break;
@@ -172,7 +183,7 @@ impl Structures {
                     .of
                     .entry(at)
                     .and_modify(|mark| mark.words = words);
-            } else if self.held() > self.most / 4 * 3 || !self.map.contains_key(&at) {
+            } else if self.held() > most || !self.map.contains_key(&at) {
                 self.give_up(at);
             } else {
                 let bytes = self.goes_with(at);
@@ -259,6 +270,25 @@ impl Structures {
 mod tests {
     use super::super::tests::{bottom, geometry};
     use super::*;
+
+    /// By what Metal recommends to hold on Macs of 16, 24, 36 and 48 GB, with
+    /// `BAREMETAL_METAL_RT_LET_GO=1` and without it: the MiB that three quarters of a Mac's own
+    /// limit are, and those kept.
+    #[test]
+    fn no_mac_keeps_more_of_what_was_given_up_than_one_of_16_gb() {
+        let of = |most: u64| [most / 4 * 3, stale_most(most)].map(|bytes| bytes >> 20);
+        let sets = [12_124, 18_186, 28_753, 38_338].map(|mib: u64| held_most(mib << 20));
+        assert_eq!(
+            sets.map(|most| of(most / 2)),
+            [[505, 505], [757, 505], [1198, 505], [1536, 505]]
+        );
+        assert_eq!(
+            sets.map(of),
+            [[1010, 505], [1515, 505], [2396, 505], [3072, 505]]
+        );
+        // One that may hold less keeps what it did.
+        assert_eq!(of(held_most(working_set(8 << 30)) / 2), [252, 252]);
+    }
 
     /// As far apart as the title puts levels that it builds one after the other.
     #[test]

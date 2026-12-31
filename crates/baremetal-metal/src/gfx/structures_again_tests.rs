@@ -252,6 +252,44 @@ fn what_is_held_of_levels_given_up_is_told() {
     }
 }
 
+/// What nothing asks for goes on a Mac of 48 GB from where it does on one of 16 GB, and what the
+/// title still has stays.
+#[test]
+fn a_mac_with_more_memory_keeps_no_more_of_what_was_given_up() {
+    let Some(b) = bench(false) else { return };
+    let builds = [0, 1, 2].map(|k| {
+        let vb = b.put(256 * k as usize, &triangle(k as f32));
+        bottom(home(&b, k), 0, vec![geometry([0, 6], 0, 3, 0, vb, 16, 0)])
+    });
+    b.submit(&builds);
+    let header = |k: usize, word: u32| _ = b.put((4 << 20) + 4096 * k, &[word, 7, 7, 7]);
+    (0..3).for_each(|k| header(k, 1));
+    let named = top(TOP, vec![instance([0.0; 3], 100, 0xFF, 0, home(&b, 2))]);
+    let on_with = |calls| (0..calls).for_each(|_| b.submit(std::slice::from_ref(&named)));
+    let own = {
+        let mut s = b.metal.structures().unwrap().borrow_mut();
+        s.most = held_most(38_338 << 20) / 2;
+        s.held.get()
+    };
+    on_with(KEEP);
+    header(0, 2);
+    let left_with = |mb: u64| {
+        // As if others took as much.
+        b.metal
+            .structures()
+            .unwrap()
+            .borrow()
+            .held
+            .set(own + (mb << 20));
+        on_with(4);
+        let s = b.metal.structures().unwrap().borrow();
+        [0, 1, 2].map(|k| s.map.contains_key(&home(&b, k)))
+    };
+    assert_eq!(left_with(500), [true; 3], "there is room");
+    assert_eq!(left_with(510), [false, true, true]);
+    assert_eq!(left_with(1500), [false, true, true]);
+}
+
 /// The title compacts a level by copying it, and gives up the memory it was built in.
 #[test]
 fn the_memory_a_level_was_copied_from_is_given_up_while_the_copy_is_used() {
