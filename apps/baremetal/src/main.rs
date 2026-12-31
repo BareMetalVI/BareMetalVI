@@ -366,9 +366,10 @@ fn main() -> Result<()> {
     quiet_fsr4();
     baremetal_core::logging::init("info");
     #[cfg(target_os = "macos")]
-    baremetal_gpu::flush_malloc();
-    #[cfg(target_os = "macos")]
     stop_gpu_on_signals();
+    // The memory worker must inherit the blocked termination signals too.
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::flush_malloc();
     #[cfg(target_os = "macos")]
     save_pipelines_at_exit();
     let cli = Cli::parse();
