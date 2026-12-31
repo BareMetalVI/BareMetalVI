@@ -262,8 +262,8 @@ if [[ -n "$hardware_rays" ]]; then
     settings+=(BAREMETAL_METAL_RT_REFIT_PAUSE=grow)
     settings+=(BAREMETAL_MIRROR_INDEX_TRIM=1) # that index stays as small as its cache
   fi
-  # From 24 to below 32 GB: what nothing uses any more goes back, as on smaller Macs, and the same trace for the
-  # tester's report. The pools stay whole and full size: a smaller one costs time.
+  # From 24 to below 32 GB: what nothing uses any more goes back and guest stacks get pages of their own, as on smaller
+  # Macs, and the same trace for the tester's report. The pools stay whole and full size: a smaller one costs time.
   # shortcut: LOST_WRAPS leaves the entries that SLOT_RUNS wrote; more goes back once it knows them.
   if (( ram_bytes >= 24 * 1073741824 && ram_bytes < 32 * 1073741824 )); then
     settings+=(BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2

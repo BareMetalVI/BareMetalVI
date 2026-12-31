@@ -804,7 +804,7 @@ test_lift_settings_key() {
 
 # --hardware-rays sets its settings but none that the person set. Without it nothing is set.
 test_hardware_rays() {
-  local log line setting small bytes
+  local log line setting small bytes arguments
   lift_stub
   fixture "$default"
   printf '#!/bin/bash\n{ echo "$*"; env; } > "$RECORD"\n' > "$default/release/baremetal"
@@ -861,10 +861,12 @@ test_hardware_rays() {
     grep -Fxq "$setting" "$RECORD" || fail "$setting set by hand was lost with 24 GB"
   done
   for bytes in 34359738368 51539607552; do
-    LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh --hardware-rays "$input"
-    [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed"
-    for setting in $small BAREMETAL_SLOT_PIECES BAREMETAL_STREAM_SQUEEZE_FLOOR_MB; do
-      ! grep -q "^${setting%%=*}=" "$RECORD" || fail "$bytes bytes got ${setting%%=*}"
+    for arguments in '' --hardware-rays; do
+      LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh $arguments "$input"
+      [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed: $arguments"
+      for setting in $small BAREMETAL_SLOT_PIECES BAREMETAL_STREAM_SQUEEZE_FLOOR_MB; do
+        ! grep -q "^${setting%%=*}=" "$RECORD" || fail "$bytes bytes got ${setting%%=*}: $arguments"
+      done
     done
   done
 
