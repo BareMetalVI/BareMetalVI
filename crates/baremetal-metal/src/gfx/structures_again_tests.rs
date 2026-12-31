@@ -290,6 +290,53 @@ fn a_mac_with_more_memory_keeps_no_more_of_what_was_given_up() {
     assert_eq!(left_with(1500), [false, true, true]);
 }
 
+/// What would have been missing had it gone when it was found given up: levels that a top level
+/// names all the same.
+#[test]
+fn levels_found_given_up_and_named_again_are_told() {
+    let Some(b) = bench(false) else { return };
+    let header = |k: u64, word: u32| _ = b.put((4 << 20) + 4096 * k as usize, &[word, 7, 7, 7]);
+    let build = |k: u64| {
+        let vb = b.put(256 * k as usize, &triangle(k as f32));
+        bottom(home(&b, k), 0, vec![geometry([0, 6], 0, 3, 0, vb, 16, 0)])
+    };
+    let copy = StructureOp::Copy {
+        dest: home(&b, 6),
+        source: home(&b, 0),
+    };
+    b.submit(&(0..6).map(build).chain([copy]).collect::<Vec<_>>());
+    (0..7).for_each(|k| header(k, 1));
+    let name = |levels: &[(u64, u32)]| {
+        let of = |&(k, mask): &(u64, u32)| instance([0.0; 3], 100, mask, 0, home(&b, k));
+        top(TOP, levels.iter().map(of).collect())
+    };
+    // Each call looks at all seven levels: a round of its own.
+    let on_with = |calls: u64| (0..calls).for_each(|_| b.submit(&[name(&[(5, 0xFF), (6, 0xFF)])]));
+    let s = || b.metal.structures().unwrap().borrow();
+    let one = s().map[&home(&b, 0)].object.bytes;
+    let told = || {
+        let (c, marks) = (b.counts(), &s().marks);
+        let asked = (c.asked_again, c.asked_late, c.asked_met);
+        (asked, marks.asked / one, marks.stale / one)
+    };
+    on_with(KEEP);
+    (0..5).for_each(|k| header(k, 2));
+    on_with(1);
+    assert_eq!(told(), ((0, 0, 0), 0, 4), "found once; a copy of 0 is in use");
+    b.submit(&[name(&[(1, 0xFF)])]);
+    assert_eq!(told(), ((1, 0, 0), 1, 3), "named after the first round");
+    on_with(1);
+    b.submit(&[name(&[(2, 0)]), name(&[(2, 0xFF)])]);
+    assert_eq!(told(), ((2, 1, 0), 2, 2), "once, and no ray meets it there");
+    // Its copy was named all the time, itself not until now.
+    b.submit(&[name(&[(0, 0), (0, 0xFF)])]);
+    assert_eq!(told(), ((3, 2, 1), 3, 2), "a ray meets one of the two");
+    b.submit(&[build(3), name(&[(3, 0xFF)])]);
+    assert_eq!(told(), ((3, 2, 1), 3, 1), "another level by now");
+    let c = b.counts();
+    assert_eq!((c.given_up, c.misread, c.out_gone), (0, 0, 0), "none went");
+}
+
 /// The title compacts a level by copying it, and gives up the memory it was built in.
 #[test]
 fn the_memory_a_level_was_copied_from_is_given_up_while_the_copy_is_used() {

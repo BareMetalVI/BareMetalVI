@@ -9,6 +9,7 @@
 
 use super::*;
 use baremetal_backend::structures::{ALLOW_COMPACTION, MINIMIZE_MEMORY};
+use baremetal_core::fast_hash::FxHashMap;
 use baremetal_core::pretend::working_set;
 use std::collections::BTreeMap;
 
@@ -31,9 +32,20 @@ struct Mark {
     gone: bool,
     /// The bytes the title gave it, 0 where that is not known.
     room: u64,
-    /// Its part of [`Marks::stale`].
-    stale: u64,
 }
+
+/// A level that a look found given up, and that nothing has named or built over since.
+#[derive(Clone, Copy)]
+struct Found {
+    /// What goes with it ([`Structures::goes_with`]).
+    bytes: u64,
+    /// An earlier round had found it so already.
+    again: bool,
+}
+
+/// A bottom level that a top level names though it was found given up: its number among those of
+/// the top level, [`Found::again`] and its bytes.
+pub(super) type Asked = (usize, bool, u64);
 
 /// Those of the bottom levels, by title address.
 #[derive(Default)]
@@ -47,8 +59,11 @@ pub(super) struct Marks {
     round: Vec<u64>,
     /// Whether what is laid over a level tells that it was given up.
     pub(super) by_room: bool,
-    /// Bytes still held of levels that the title had given up when each was last looked at.
+    /// The levels found given up that are still held, and the bytes of all of them.
+    found: FxHashMap<u64, Found>,
     pub(super) stale: u64,
+    /// The bytes of those that a top level named again (`Counts::asked_again`), all together.
+    pub(super) asked: u64,
     /// The levels that stand at several addresses, and how many of these the round under way found
     /// given up.
     shared: FastMap<*const Built, usize>,
@@ -93,17 +108,26 @@ impl Marks {
         }
     }
 
-    /// The level at `at` holds `bytes` for nothing.
-    fn holds_stale(&mut self, at: u64, bytes: u64) {
-        if let Some(mark) = self.of.get_mut(&at) {
-            self.stale = self.stale - mark.stale + bytes;
-            mark.stale = bytes;
-        }
+    /// The level at `at` is found given up from here on, or no more; what was known of it.
+    fn find(&mut self, at: u64, now: Option<Found>) -> Option<Found> {
+        let before = match now {
+            Some(found) => self.found.insert(at, found),
+            None => self.found.remove(&at),
+        };
+        let bytes = |found: Option<Found>| found.map_or(0, |found| found.bytes);
+        self.stale = self.stale - bytes(before) + bytes(now);
+        before
+    }
+
+    /// A top level names the level at `at`, its bottom level `k` of `bytes`: whether it was found
+    /// given up.
+    pub(super) fn named(&mut self, at: u64, k: usize, bytes: u64) -> Option<Asked> {
+        self.find(at, None).map(|found| (k, found.again, bytes))
     }
 
     /// A level stands at `at` since `call`, or none any more.
     pub(super) fn put(&mut self, at: u64, call: Option<u64>) -> Option<Left> {
-        self.holds_stale(at, 0);
+        self.find(at, None);
         let mark = call.map(|call| Mark {
             call,
             words: None,
@@ -111,7 +135,6 @@ impl Marks {
             gone: false,
             // One that is updated or built again has the room it had.
             room: self.of.get(&at).map_or(0, |mark| mark.room),
-            stale: 0,
         });
         match mark {
             Some(mark) => self.of.insert(at, mark),
@@ -122,6 +145,8 @@ impl Marks {
     }
 
     pub(super) fn copied(&mut self, at: u64) {
+        // The title still had it.
+        self.find(at, None);
         if let Some(mark) = self.of.get_mut(&at) {
             mark.copied = true;
         }
@@ -169,7 +194,7 @@ impl Structures {
             let rests = self.map.get(&at).map(|b| self.calls - b.used.get());
             let in_use = rests.is_some_and(|calls| calls < IN_USE) && !copied;
             let rests = rests.is_none_or(|calls| calls >= KEEP) || copied;
-            self.marks.holds_stale(at, 0);
+            let before = self.marks.find(at, None);
             if !in_use && !rests || !self.marks.given_up(at, resolve) {
                 continue;
             }
@@ -186,9 +211,24 @@ impl Structures {
             } else if self.held() > most || !self.map.contains_key(&at) {
                 self.give_up(at);
             } else {
-                let bytes = self.goes_with(at);
-                self.marks.holds_stale(at, bytes);
+                let found = Found {
+                    bytes: self.goes_with(at),
+                    again: before.is_some(),
+                };
+                self.marks.find(at, Some(found));
             }
+        }
+    }
+
+    /// Counts the levels `asked` for by a top level, whose instances name the bottom levels `of`,
+    /// each where a ray can meet it or not.
+    pub(super) fn asked_for(&mut self, asked: &[Asked], of: &[(Option<usize>, bool)]) {
+        for &(k, again, bytes) in asked {
+            let met = of.contains(&(Some(k), true));
+            self.counts.asked_again += 1;
+            self.counts.asked_late += u64::from(again);
+            self.counts.asked_met += u64::from(again && met);
+            self.marks.asked += bytes;
         }
     }
 
@@ -256,12 +296,7 @@ impl Structures {
         let mark = self.marks.of.get(&at).copied();
         self.put(at, None);
         if let Some(mark) = mark {
-            let gone = Mark {
-                gone: true,
-                stale: 0,
-                ..mark
-            };
-            self.marks.of.insert(at, gone);
+            self.marks.of.insert(at, Mark { gone: true, ..mark });
         }
     }
 }

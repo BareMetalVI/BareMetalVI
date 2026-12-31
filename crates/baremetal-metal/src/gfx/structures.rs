@@ -290,6 +290,12 @@ struct Counts {
     misread: u64,
     words_changed: u64,
     forced: u64,
+    /// Times that a top level named a level which was found given up and still held; of these those
+    /// after more than one round had found it so, and of these those where rays would meet it: it
+    /// would have been missing had it gone by then.
+    asked_again: u64,
+    asked_late: u64,
+    asked_met: u64,
     /// Structure views bound: to a top level, to the empty one.
     bound: u64,
     bound_empty: u64,
@@ -1139,6 +1145,7 @@ impl Structures {
         let mut bottoms: Vec<(u64, Rc<Object>, u32)> = Vec::new();
         let mut places: Vec<Place> = Vec::new();
         let mut seen: FastMap<u64, Option<usize>> = FastMap::default();
+        let mut asked = Vec::new();
         let of: Vec<(Option<usize>, bool)> = instances
             .iter()
             .map(|d| {
@@ -1146,6 +1153,7 @@ impl Structures {
                 let bottom = *seen.entry(at).or_insert_with(|| {
                     let built = self.map.get(&at).filter(|b| b.top.is_none() && b.whole())?;
                     built.used.set(self.calls);
+                    asked.extend(self.marks.named(at, bottoms.len(), built.object.bytes));
                     let start = size_of_val(&places[..]) as u32;
                     bottoms.push((built.object.id(), built.object.clone(), start));
                     places.extend_from_slice(&built.places);
@@ -1182,6 +1190,7 @@ impl Structures {
                 (bottom, meant && good)
             })
             .collect();
+        self.asked_for(&asked, &of);
         let may = self.tops > 0 && refit::may(true);
         frame_time::count(Metric::RtTopFullOff, u64::from(self.tops > 0 && !may));
         self.counts.past_index += u64::from(self.tops > 0 && instances.len() > 1 << 16);
@@ -1642,6 +1651,7 @@ impl Structures {
             structures = self.map.len(),
             held_mb = self.held.get() >> 20,
             stale_mb = self.marks.stale >> 20,
+            asked_mb = self.marks.asked >> 20,
             spare_mb = spare >> 20,
             copied_mb = self
                 .again
