@@ -1610,6 +1610,25 @@ fn forgetting_a_texture_keeps_retained_entries_until_the_resource_is_replaced() 
 }
 
 #[test]
+fn a_depth_twin_only_accepts_stores_to_backed_mips() {
+    let h = NativeHost::new(Recording::default());
+    let desc = TextureDesc { mips: 3, ..TextureDesc::d2(Format::D32FloatS8, 8, 8) };
+    let depth = h.texture(&desc).unwrap();
+    let key = 0x4EA9_0E00;
+    h.register_texture(key, &depth);
+    h.register_depth(key, &depth, &desc);
+    let view = |mip| crate::descriptor::View::Unordered(key, 0, Some([41, 4, mip, 0, 0, 0, 0, 0, 0, 0]));
+    let plane = |mip| h.twin_plane(key, &depth, &view(mip));
+    assert!(plane(3).is_none());
+    assert!(!h.twins.borrow().contains_key(&key));
+    assert_eq!(plane(2).is_some(), twin::preserve_view());
+    assert!(plane(0).is_some());
+    assert!(plane(3).is_none());
+    #[cfg(target_os = "macos")]
+    assert!(h.unordered_clear_target(&view(2)).is_none(), "a clear must never select the base level instead");
+}
+
+#[test]
 fn shared_depth_keys_use_one_twin_and_colour_reads_follow_its_planes() {
     let h = NativeHost::new(Recording::default());
     let desc = TextureDesc::d2(Format::D32FloatS8, 8, 8);

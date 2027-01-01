@@ -1369,7 +1369,12 @@ fn an_array_store_reaches_a_lamps_shadow_map() {
         (true, 3, [56, 5, 0, 1, 2, 0, 0, 0, 0, 0], 1),
         (false, 1, [56, 4, 0, 0, 0, 0, 0, 0, 0, 0], 0),
         (false, 3, [56, 5, 0, 1, 2, 0, 0, 0, 0, 0], 1),
+        // The first writable view of these textures is above mip zero.
+        (true, 1, [56, 4, 1, 0, 0, 0, 0, 0, 0, 0], 0),
+        (true, 3, [56, 5, 2, 1, 2, 0, 0, 0, 0, 0], 1),
     ].into_iter().enumerate() {
+        let mip = view[2] as usize;
+        if mip != 0 && !crate::native::twin::preserve_view() { continue; }
         let Some(mut t) = title() else { return };
         t.host.lamp_shadows = on;
         let f = super::addr_tests::Fixture::new(&t);
@@ -1384,13 +1389,26 @@ fn an_array_store_reaches_a_lamps_shadow_map() {
         crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &buffer, start);
         assert!(t.host.mirror(start).unwrap());
         let dim = if layers > 1 { TexDim::D2Array } else { TexDim::D2 };
-        let desc = TextureDesc { dim, depth_or_layers: layers, render_target: true, ..TextureDesc::d2(Format::D16Unorm, 16, 16) };
+        let desc = TextureDesc { dim, depth_or_layers: layers, render_target: true, mips: mip + 1, ..TextureDesc::d2(Format::D16Unorm, 16 << mip, 16 << mip) };
         let tex = t.host.texture(&desc).unwrap();
         let key = 0x4EA9_0200 + n * 0x100;
         t.host.register_texture(key, &tex);
         t.host.register_depth(key, &tex, &desc);
         crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &view, start + 32);
         assert!(t.host.mirror(start + 32).unwrap());
+        if mip != 0 {
+            let twin = t.host.twin_of(&tex).expect("a higher mip needs a writable depth twin");
+            // Start the depth and colour sides with zeroes in every level and slice.
+            t.host.run_twin_copies_for_test(true, &tex);
+            for layer in 0..layers {
+                for level in 0..=mip {
+                    let side = desc.width >> level;
+                    let zero = vec![0u8; side * side * 2];
+                    t.host.backend.upload_texture(&twin, level, layer, &zero, side * 2, zero.len());
+                }
+            }
+            assert_eq!(t.host.run_twin_copies_for_test(false, &tex), 1);
+        }
         let Pipe::Compute(pso) = t.compute_pipe(&cs, "array store") else { panic!("{:?}", t.shaders) };
         let mut l = NativeList::default();
         // Every slice far away first, as the title clears a map: 0 in the depth texture, then in its twin.
@@ -1406,8 +1424,34 @@ fn an_array_store_reaches_a_lamps_shadow_map() {
             assert!(!on && layers > 1, "only an array has no twin, and only without the switch");
             continue;
         };
+        if mip != 0 {
+            for layer in 0..layers {
+                for level in 0..=mip {
+                    if (level, layer) == (mip, slice) { continue; }
+                    let side = desc.width >> level;
+                    let mut other = vec![0xff; side * side * 2];
+                    t.host.backend.read_texture(&twin, level, layer, &mut other, side * 2, 0);
+                    assert!(other.iter().all(|&v| v == 0), "stray store to mip {level}, slice {layer}");
+                }
+            }
+        }
         let mut texels = [0u8; 16 * 16 * 2];
-        t.host.backend.read_texture(&twin, 0, slice, &mut texels, 32, 0);
+        t.host.backend.read_texture(&twin, mip, slice, &mut texels, 32, 0);
+        if mip != 0 {
+            let mut expected = [0u8; 512];
+            let at = 2 * (5 * 16 + 9);
+            expected[at..at + 2].fill(255);
+            assert_eq!(texels, expected, "a single pixel in the selected view");
+            // Copy back into the depth plane, wipe the twin and get the same pixel back.
+            assert_eq!(t.host.run_twin_copies_for_test(false, &tex), 1);
+            t.host.backend.upload_texture(&twin, mip, slice, &[0; 512], 32, 512);
+            texels.fill(255);
+            t.host.backend.read_texture(&twin, mip, slice, &mut texels, 32, 0);
+            assert_eq!(texels, [0; 512]);
+            assert_eq!(t.host.run_twin_copies_for_test(true, &tex), 1);
+            t.host.backend.read_texture(&twin, mip, slice, &mut texels, 32, 0);
+            assert_eq!(texels, expected, "the depth plane retained the higher mip");
+        }
         let set: Vec<usize> = (0..256).filter(|i| texels[2 * i..2 * i + 2] == [255, 255]).collect();
         eprintln!("switch {on}, {layers} slices: texels set {set:?}");
         assert!(!on || set == [5 * 16 + 9], "switch {on}, {layers} slices: {set:?}");
