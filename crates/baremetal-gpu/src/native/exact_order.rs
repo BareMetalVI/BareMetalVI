@@ -570,7 +570,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 b.is_some_and(|b| super::super::rt::structure_of(&b.user_data, slot).is_some());
             #[cfg(not(target_os = "macos"))]
             let own = false;
-            if own || slot == baremetal_shader::emit::VIEW_STRIDES {
+            use baremetal_shader::emit::{VIEW_ENTRIES, VIEW_STRIDES};
+            if own || matches!(slot, VIEW_ENTRIES | VIEW_STRIDES) {
                 continue;
             }
             match (view, root.get(usize::from(slot))) {

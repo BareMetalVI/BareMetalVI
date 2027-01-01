@@ -3117,6 +3117,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(heap)
     }
 
+    /// The same allocation that the resource heap already keeps resident. The translated
+    /// raw reads are bounded by HEAP_VIEWS, including when there is no title heap.
+    pub(super) fn view_entries(&self, heap: &NativeHeap<B>) -> Option<u64> {
+        (heap.kind == HeapKind::Resource
+            && Self::resource_entries(heap.count) >= baremetal_shader::emit::HEAP_VIEWS as usize)
+            .then(|| self.backend.heap_address(&heap.heap, 0))
+    }
+
     /// The entries of a resource heap of `count` title entries: the title's, the view pairs of
     /// the pool-offset contract, and then up to the translator's clamp of heap indices
     /// (`HEAP_VIEWS`: a translated shader reads no entry past it, and reads the host's null
@@ -6075,9 +6083,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         for &(slot, kind) in &b.views {
-            // The translator's own table, not a title root parameter: the strides of the views
-            // in the heap the shader indexes.
-            if slot == baremetal_shader::emit::VIEW_STRIDES {
+            // Both host tables describe the heap that the shader indexes.
+            use baremetal_shader::emit::{VIEW_ENTRIES, VIEW_STRIDES};
+            if matches!(slot, VIEW_ENTRIES | VIEW_STRIDES) {
                 let heap = match (&p.heap, heap) {
                     (Some(h), _) | (None, Some(h)) => h.clone(),
                     (None, None) => {
@@ -6086,6 +6094,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         h
                     }
                 };
+                if slot == VIEW_ENTRIES {
+                    let gpu = self
+                        .view_entries(&heap)
+                        .ok_or_else(|| "resource heap too short for texture queries".to_string())?;
+                    args = args.address(gpu);
+                    continue;
+                }
                 let pages = self.view_strides(&heap)?;
                 let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
                 bufs.push(pages.buf.clone());

@@ -9989,6 +9989,10 @@ impl<'a> Lower<'a> {
                     .then(|| inst.write(Reg::S(code + first + 1)))
                     .flatten();
                 if d1_value.is_some_and(|v| self.width_bits_or_null_test(v)) {
+                    let null = match self.empty_image(h) {
+                        Some(empty) => self.s.m.bin(c, Bin::Or, null, empty),
+                        None => null,
+                    };
                     let format = k(self, 1 << 20);
                     let view = self.s.m.bin(c, Bin::Or, d1, format);
                     d1 = self.s.m.select(c, null, zero, view);
@@ -10496,6 +10500,29 @@ impl<'a> Lower<'a> {
         let clamp = self.s.m.bin(c, Bin::Mul, q, step);
         // FMax.
         self.binary(35, lod, clamp)
+    }
+
+    /// A zeroed Metal entry may report the same dimensions as a real one-pixel view.
+    /// Read the ID of the very same entry. Shader::heap_handle already clamped the index.
+    /// Metal writes three u64s per entry, with the texture ID in the middle. A zero
+    /// low half alone is insufficient. No extra binding is needed for ordinary samples.
+    fn empty_image(&mut self, handle: V) -> Option<V> {
+        let index = *self
+            .s
+            .texture_index
+            .get(&handle)
+            .or_else(|| self.s.writable_image_index.get(&handle))?;
+        let entries = self.s.root_srv_handle(super::VIEW_ENTRIES);
+        let stride = self.s.m.i32(24);
+        let base = self.s.m.bin(self.cur, Bin::Mul, index, stride);
+        let [low, high] = [8, 12].map(|offset| {
+            let offset = self.s.m.i32(offset);
+            let at = self.s.m.bin(self.cur, Bin::Add, base, offset);
+            self.raw_dword(entries, at)
+        });
+        let id = self.s.m.bin(self.cur, Bin::Or, low, high);
+        let zero = self.s.m.i32(0);
+        Some(self.s.m.cmp(self.cur, pred::EQ, id, zero))
     }
 
     /// Dword `index` of the view-stride table: the stride and the format
@@ -17412,6 +17439,7 @@ impl<'a> Lower<'a> {
             let d = self
                 .s
                 .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+            let empty = self.empty_image(h);
             let volume_depth = if uav && kind == 4 {
                 self.volume_uav_bounds(h, Some(d)).map(|(_, count)| count)
             } else {
@@ -17433,6 +17461,13 @@ impl<'a> Lower<'a> {
                     depth
                 } else {
                     self.s.m.extract(c, d, ch)
+                };
+                // Include the components synthesized above, such as the UAV level count.
+                let x = if let Some(empty) = empty {
+                    let zero = self.s.m.i32(0);
+                    self.s.m.select(c, empty, zero, x)
+                } else {
+                    x
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }

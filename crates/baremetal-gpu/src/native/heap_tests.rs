@@ -1479,7 +1479,8 @@ fn a_null_test_of_view_addresses_tells_a_view_from_an_empty_entry() {
     drop(records);
 }
 
-/// The size query of the texture at table entry 1 (`image_get_resinfo`), width and height stored.
+/// Width, height and mip count from the texture at entry 1. Store one more word for the
+/// compiler's scalar test of that same descriptor (one for a live view, zero for null).
 const CS_SIZE: &[u32] = &[
     0xBE8A_0304, // s_mov_b32 s10, s4
     0xBE8B_0380, // s_mov_b32 s11, 0
@@ -1487,20 +1488,30 @@ const CS_SIZE: &[u32] = &[
     0xF40C_0405, 0xFA00_0020, // s_load_dwordx8 s[16:23], s[10:11], 0x20
     0x7E00_0280, // v_mov_b32 v0, 0
     0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-    0xF038_1308, 0x0004_0200, // image_get_resinfo v[2:3], v0, s[16:23] dmask:0x3 dim:2D unorm
+    0xF038_1B08, 0x0004_0200, // image_get_resinfo v[2:4], v0, s[16:23] dmask:0xb dim:2D unorm
     0xBF8C_3F70, // s_waitcnt vmcnt(0)
     0xE070_0000, 0x8003_0200, // buffer_store_dword v2, off, s[12:15], 0
     0xE070_0004, 0x8003_0300, // buffer_store_dword v3, off, s[12:15], 0 offset:4
+    0xE070_0008, 0x8003_0400, // buffer_store_dword v4, off, s[12:15], 0 offset:8
+    0xBF00_8011, // s_cmp_eq_i32 s17, 0
+    0x8518_8180, // s_cselect_b32 s24, 0, 1
+    0x7E0A_0218, // v_mov_b32 v5, s24
+    0xE070_000C, 0x8003_0500, // buffer_store_dword v5, off, s[12:15], 0 offset:12
     0xBF81_0000, // s_endpgm
 ];
 
-/// What the host reports as the size of a texture entry no view was ever written to (the heap's
-/// zeroed entry, as also left by a released or evicted texture), and of one a view of no resource
-/// (D3D12's null descriptor) was written to over a texture's view: 0 by 0, the size the null-test
-/// rule of `Lower::descriptor_data` takes for a null view. The view of no resource used to leave
-/// the entry as it was, showing the texture's size.
 #[test]
 fn a_texture_entry_never_written_or_null_has_size_0() {
+    check_texture_size(false);
+}
+
+#[test]
+fn a_writable_texture_entry_never_written_or_null_has_size_0() {
+    check_texture_size(true);
+}
+
+/// Reuse one heap entry and the same pipeline. A real 1x1 image has to survive the null check.
+fn check_texture_size(writable: bool) {
     let mut uav = [0u8; 32];
     uav[0] = 0x41;
     uav[4..6].copy_from_slice(&[3, 3]);
@@ -1508,7 +1519,7 @@ fn a_texture_entry_never_written_or_null_has_size_0() {
     uav[20..23].copy_from_slice(&[4, 4, 0]);
     let mut image = [0u8; 32];
     image[0] = 0x41;
-    image[4..6].copy_from_slice(&[0, 3]);
+    image[4..6].copy_from_slice(&[if writable { 3 } else { 0 }, 3]);
     image[8] = 8;
     image[16] = 1;
     image[20..23].copy_from_slice(&[8, 4, 1]);
@@ -1516,8 +1527,8 @@ fn a_texture_entry_never_written_or_null_has_size_0() {
     let cs = shaders::translate(&c).unwrap();
     let Some(mut t) = title() else { return };
     let f = super::addr_tests::Fixture::new(&t);
-    let records = vec![0u32; 8 * 2];
-    let start = records.as_ptr() as u64;
+    let mut records = vec![0u32; 8 * 2];
+    let start = records.as_mut_ptr() as u64;
     let heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
     let mut resource = [0u32; 14];
     resource[0] = 1;
@@ -1529,28 +1540,46 @@ fn a_texture_entry_never_written_or_null_has_size_0() {
     let canary = super::addr_tests::CANARY;
     let Pipe::Compute(pso) = t.compute_pipe(&cs, "null size") else { panic!("{:?}", t.shaders) };
     let size = |t: &Title<Metal>| {
-        f.put(0x2_0000, &[canary; 2]);
+        f.put(0x2_0000, &[canary; 4]);
         let mut l = NativeList::default();
         l.set_heaps(Some(&heap), None);
         l.set_compute_pipeline(&pso);
         l.set_compute_root_table(0, &heap, 0);
         l.dispatch(1, 1, 1).unwrap();
         super::run(&t.host, &[&l]);
-        f.get(0x2_0000, 2)
+        f.get(0x2_0000, 4)
     };
-    assert_eq!(size(&t), [0, 0], "an entry never written");
-    // A 5x8 texture's view there, then a view of no resource (D3D12's null descriptor).
-    let tex = t.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 5, 8)).unwrap();
-    let key = 0x4EA9_0300;
-    t.host.register_texture(key, &tex);
-    let mut srv = [0u32; 10];
-    (srv[0], srv[1], srv[5]) = (28, 4, 1);
-    crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start + 32);
-    assert!(t.host.mirror(start + 32).unwrap());
-    assert_eq!(size(&t), [5, 8], "a view");
-    crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), &srv, start + 32);
-    assert!(t.host.mirror(start + 32).unwrap());
-    assert_eq!(size(&t), [0, 0], "a view of no resource");
+    let empty = size(&t);
+    let wide = 0x4EA9_0300;
+    let tiny = wide + 16;
+    for (key, w, h) in [(wide, 5, 8), (tiny, 1, 1)] {
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, w, h);
+        desc.unordered_access = writable;
+        let tex = t.host.texture(&desc).unwrap();
+        t.host.register_texture(key, &tex);
+    }
+    let replace = |key: usize| {
+        let mut desc = [0u32; 10];
+        (desc[0], desc[1]) = (28, 4); // RGBA8, 2D
+        let null = std::ptr::null();
+        if writable {
+            crate::descriptor::create_uav(null, key as _, null, &desc, start + 32);
+        } else {
+            desc[5] = 1; // one mip
+            crate::descriptor::create_srv(null, key as _, &desc, start + 32);
+        }
+        assert!(t.host.mirror(start + 32).unwrap());
+        size(&t)
+    };
+    let full = replace(wide);
+    let cleared = replace(0);
+    assert_eq!(replace(tiny), [1, 1, 1, 1], "a one-pixel view");
+    let cleared_again = replace(0);
+    assert_eq!(replace(wide), [5, 8, 1, 1], "the first view restored");
+    assert_eq!(full, [5, 8, 1, 1], "a view");
+    assert_eq!(empty, [0; 4], "an entry never written");
+    assert_eq!(cleared, [0; 4], "a view of no resource");
+    assert_eq!(cleared_again, [0; 4], "a one-pixel view cleared");
     drop(records);
 }
 

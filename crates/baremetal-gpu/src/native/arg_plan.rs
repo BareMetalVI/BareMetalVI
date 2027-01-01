@@ -11,7 +11,7 @@ use super::*;
 use baremetal_shader::RootType;
 use baremetal_shader::emit::{
     DISPATCH_THREADS, FRAME_SECONDS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW,
-    ROOT_VIEW_OFFSET, UserData, VIEW_STRIDES,
+    ROOT_VIEW_OFFSET, UserData, VIEW_ENTRIES, VIEW_STRIDES,
 };
 
 /// A draw's root parameters. `None`: the slot is unset or holds another kind.
@@ -30,6 +30,8 @@ pub(crate) trait Addresses {
     fn root(&mut self, address: u64, kind: View) -> Option<u64>;
     /// The GPU address of the bound heap's view strides.
     fn strides(&mut self) -> Option<u64>;
+    /// GPU address of the same resource heap the shader indexes.
+    fn entries(&mut self) -> Option<u64>;
 }
 
 /// Values known only when the work is submitted or that come from the command itself.
@@ -182,10 +184,10 @@ impl ArgPlan {
             block[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         for &(slot, kind) in &self.views {
-            let gpu = if slot == VIEW_STRIDES {
-                addresses.strides()?
-            } else {
-                addresses.root(roots.view(slot)?, kind)?
+            let gpu = match slot {
+                VIEW_ENTRIES => addresses.entries()?,
+                VIEW_STRIDES => addresses.strides()?,
+                _ => addresses.root(roots.view(slot)?, kind)?,
             };
             // `RootArgs::address`: 8-byte aligned.
             out.resize(out.len().next_multiple_of(8), 0);
@@ -252,6 +254,13 @@ impl<B: DescriptorBackend> Addresses for Submitting<'_, B> {
             _ => *self.untracked = true,
         }
         Some(gpu)
+    }
+
+    fn entries(&mut self) -> Option<u64> {
+        if self.heap.is_none() && self.bound.is_none() {
+            *self.heap = self.host_heap();
+        }
+        self.host.view_entries(self.heap.as_ref().or(self.bound)?)
     }
 
     fn strides(&mut self) -> Option<u64> {
