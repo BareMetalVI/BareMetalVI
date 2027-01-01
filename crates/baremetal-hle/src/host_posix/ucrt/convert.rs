@@ -3,7 +3,7 @@
 //! the multibyte (UTF-8) to wide (UTF-16) conversions.
 
 use super::runtime::bad_param;
-use super::{Ch, EILSEQ, EINVAL, ERANGE, TRUNCATE, exports, set_errno, units};
+use super::{Ch, EILSEQ, EINVAL, ERANGE, TRUNCATE, exports, set_errno};
 
 fn is_space(c: u32) -> bool {
     matches!(c, 0x20 | 0x09..=0x0D)
@@ -24,6 +24,10 @@ pub(super) enum Kind {
 
 /// `strtol` and its relatives over narrow or wide units. The result is
 /// sign-extended for signed kinds and zero-extended for unsigned ones.
+///
+/// The units are read one by one up to the first that ends the number, never
+/// to the end of the string: a title that reads a text of megabytes number by
+/// number would pay its length at each of them.
 pub(super) unsafe fn parse_int<C: Ch>(
     s: *const C,
     end: *mut *const C,
@@ -37,9 +41,9 @@ pub(super) unsafe fn parse_int<C: Ch>(
         }
         return u64::from(bad_param(EINVAL) == 0);
     }
-    // SAFETY: a NUL-terminated string.
-    let u = unsafe { units(s) };
-    let at = |i: usize| u.get(i).map_or(0, |c| c.get());
+    // SAFETY: a NUL-terminated string, read in order and no further than its
+    // first unit outside of the number.
+    let at = |i: usize| unsafe { (*s.add(i)).get() };
     let mut i = 0;
     while is_space(at(i)) {
         i += 1;
@@ -345,11 +349,38 @@ fn parse_single(s: &[u8]) -> Option<(f32, usize)> {
     Some((v, n))
 }
 
-/// Narrow units of a wide string for scanning: anything above ASCII ends a number.
-fn ascii_of(u: &[u16]) -> Vec<u8> {
-    u.iter()
-        .map(|&c| u8::try_from(c).ok().filter(u8::is_ascii).unwrap_or(0xFF))
-        .collect()
+/// The start of a string that [`float_prefix`] may read: leading spaces, then
+/// every unit a floating-point number can hold. Nothing beyond it can change
+/// what is read, and the rest of the string is not looked at ([`parse_int`]).
+///
+/// # Safety
+/// `s` is a NUL-terminated string.
+unsafe fn float_units<'a, C: Ch>(s: *const C) -> &'a [C] {
+    let of_a_number = |c: u32| {
+        u8::try_from(c).is_ok_and(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.' | b'(' | b')' | b'_')
+        })
+    };
+    let mut n = 0;
+    // SAFETY: the NUL is in neither set, so nothing past it is read.
+    unsafe {
+        while is_space((*s.add(n)).get()) {
+            n += 1;
+        }
+        while of_a_number((*s.add(n)).get()) {
+            n += 1;
+        }
+        std::slice::from_raw_parts(s, n)
+    }
+}
+
+/// The same units of a wide string, narrowed: they are all ASCII.
+///
+/// # Safety
+/// `s` is a NUL-terminated string.
+unsafe fn float_units_of_wide(s: *const u16) -> Vec<u8> {
+    // SAFETY: the caller's string.
+    unsafe { float_units(s) }.iter().map(|&c| c as u8).collect()
 }
 
 pub extern "system" fn strtod(s: *const u8, end: *mut *const u8) -> f64 {
@@ -362,7 +393,7 @@ pub extern "system" fn strtod(s: *const u8, end: *mut *const u8) -> f64 {
         return 0.0;
     }
     // SAFETY: a NUL-terminated string.
-    let b = unsafe { super::bytes(s) };
+    let b = unsafe { float_units(s) };
     let (v, n) = parse_double(b).unwrap_or((0.0, 0));
     if !end.is_null() {
         // SAFETY: the title passes a valid pointer or null.
@@ -381,7 +412,7 @@ pub extern "system" fn strtof(s: *const u8, end: *mut *const u8) -> f32 {
         return 0.0;
     }
     // SAFETY: a NUL-terminated string.
-    let b = unsafe { super::bytes(s) };
+    let b = unsafe { float_units(s) };
     let (v, n) = parse_single(b).unwrap_or((0.0, 0));
     if !end.is_null() {
         // SAFETY: the title passes a valid pointer or null.
@@ -400,7 +431,7 @@ pub extern "system" fn wcstod(s: *const u16, end: *mut *const u16) -> f64 {
         return 0.0;
     }
     // SAFETY: a NUL-terminated string.
-    let b = ascii_of(unsafe { super::wide(s) });
+    let b = unsafe { float_units_of_wide(s) };
     let (v, n) = parse_double(&b).unwrap_or((0.0, 0));
     if !end.is_null() {
         // SAFETY: the title passes a valid pointer or null.
@@ -419,7 +450,7 @@ pub extern "system" fn wcstof(s: *const u16, end: *mut *const u16) -> f32 {
         return 0.0;
     }
     // SAFETY: a NUL-terminated string.
-    let b = ascii_of(unsafe { super::wide(s) });
+    let b = unsafe { float_units_of_wide(s) };
     let (v, n) = parse_single(&b).unwrap_or((0.0, 0));
     if !end.is_null() {
         // SAFETY: the title passes a valid pointer or null.
@@ -1299,5 +1330,68 @@ mod tests {
         assert_eq!(wcstof(std::ptr::null(), &mut end16), 0.0);
         assert!(end16.is_null());
         assert_eq!(super::super::errno(), EINVAL);
+    }
+
+    /// A character that counts its reads.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+    struct Counted(u8);
+
+    thread_local!(static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+    impl Ch for Counted {
+        fn get(self) -> u32 {
+            READS.set(READS.get() + 1);
+            u32::from(self.0)
+        }
+        fn make(v: u32) -> Self {
+            Self(v as u8)
+        }
+    }
+
+    /// A title reads a text of megabytes number by number: each call pays for
+    /// its number, not for the text behind it.
+    #[test]
+    fn a_number_is_read_without_the_text_behind_it() {
+        let text: Vec<Counted> = (b"  -12345,".iter())
+            .chain(std::iter::repeat_n(&b'7', 100_000))
+            .chain(&[0])
+            .map(|&c| Counted(c))
+            .collect();
+        let mut end = std::ptr::null();
+        // SAFETY: a NUL-terminated string and a place for the end.
+        let got = unsafe { parse_int(text.as_ptr(), &mut end, 10, Kind::I32) };
+        assert_eq!(got as i64, -12345);
+        assert_eq!(
+            (end as usize - text.as_ptr() as usize) / size_of::<Counted>(),
+            8
+        );
+        assert!(READS.get() < 50, "{} characters read", READS.get());
+
+        READS.set(0);
+        // SAFETY: a NUL-terminated string.
+        assert_eq!(unsafe { float_units(text.as_ptr()) }.len(), 8);
+        assert!(READS.get() < 50, "{} characters read", READS.get());
+    }
+
+    /// What [`float_units`] keeps of a string reads as the whole string does.
+    #[test]
+    fn the_units_of_a_number_read_as_the_whole_string() {
+        let pieces = [
+            " ", "\t", "-", "+", "0", "7", "x", "p", "e", "E", ".", "inf", "INITY", "nan", "(a_1)",
+            ",", "\u{e9}", "z",
+        ];
+        let mut state = 1u32;
+        for _ in 0..200_000 {
+            let mut text = String::new();
+            for _ in 0..8 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                text.push_str(pieces[(state >> 16) as usize % pieces.len()]);
+            }
+            text.push('\0');
+            let all = text.trim_end_matches('\0').as_bytes();
+            // SAFETY: a NUL-terminated string.
+            let kept = unsafe { float_units(text.as_ptr()) };
+            assert_eq!(float_prefix(kept), float_prefix(all), "{text:?}");
+        }
     }
 }
