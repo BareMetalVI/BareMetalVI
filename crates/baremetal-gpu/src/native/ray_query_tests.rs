@@ -344,7 +344,24 @@ fn a_walk_as_a_ray_query_finds_the_closest_triangle_of_the_titles_structure() {
 /// has: packed and 16-bit indices, three floats and quantised positions in their three orders.
 #[test]
 fn a_ray_query_gives_the_vertices_of_the_triangle_it_hit() {
-    let Some((mut t, cs)) = query(&corners(), 40, queries(Bounds::default())) else { return };
+    check_corners(false, false);
+}
+
+/// A hit exposes the corners after the bottom-level geometry transform. The top-level instance
+/// translation is separate. Exercise both plain and packed indices, and both position formats.
+#[test]
+fn ray_query_corners_apply_only_the_geometry_transform() {
+    check_corners(true, false);
+}
+
+#[test]
+fn ray_query_corners_with_transforms_and_refit_seats() {
+    check_corners(true, true);
+}
+
+fn check_corners(moved: bool, seated: bool) {
+    let bounds = Bounds { seated, ..Bounds::default() };
+    let Some((mut t, cs)) = query(&corners(), 40, queries(bounds)) else { return };
     let fx = Fixture::new(&t);
     let free = std::cell::Cell::new(0);
     let put = |words: &[u32]| {
@@ -404,12 +421,23 @@ fn a_ray_query_gives_the_vertices_of_the_triangle_it_hit() {
             transform: None,
         }
     };
-    let first = vec![geometry(2, 53, true, 6, floats(0, 2)), geometry(2, 57, false, 6, floats(2, 2))];
-    let second = vec![
+    let mut first = vec![geometry(2, 53, true, 6, floats(0, 2)), geometry(2, 57, false, 6, floats(2, 2))];
+    let mut second = vec![
         geometry(2, 53, false, 16, quantised(4, 2, 0, [2, 1, 0])),
         geometry(1, 57, false, 16, quantised(6, 1, 1, [2, 0, 1])),
         geometry(1, 57, false, 16, quantised(7, 1, 2, [0, 1, 2])),
     ];
+    if moved {
+        // Keep the same three ray lanes inside each triangle. Different rows catch transposition,
+        // and the binary fractions keep the expected coordinates exact even with contraction.
+        let slant = [1., 0., 0., 0.0625, 0., 2., 0., 2., 0.5, -0.25, 2., 16.];
+        let shift = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 8.];
+        first[0].transform = Some(slant);
+        first[1].transform = Some(shift);
+        second[0].transform = Some(shift);
+        second[1].transform = Some(slant);
+        // Leave one geometry untransformed in the same bottom level.
+    }
     let other = BOTTOM + 0x1000;
     let mut instances = [instance([0.0; 3], 1, 0xFF), instance([0.0; 3], 2, 0xFF), instance([12.0, 0.0, 0.0], 3, 0xFF)];
     // The first names a bottom level nobody built.
@@ -442,7 +470,13 @@ fn a_ray_query_gives_the_vertices_of_the_triangle_it_hit() {
             // Stored as 1, 2, 0; the first geometry's corners 0 and 2 change places.
             let order = if k < 2 { [0, 2, 1] } else { [1, 2, 0] };
             for (corner, v) in order.into_iter().enumerate() {
-                want[4 * corner..][..3].copy_from_slice(&triangle(k)[v].map(f32::to_bits));
+                let [x, y, z] = triangle(k)[v];
+                let p = match (moved, k) {
+                    (true, 0 | 1 | 6) => [x + 0.0625, 2. * y + 2., 0.5 * x - 0.25 * y + 2. * z + 16.],
+                    (true, 2..=5) => [x, y, z + 8.],
+                    _ => [x, y, z],
+                };
+                want[4 * corner..][..3].copy_from_slice(&p.map(f32::to_bits));
             }
         }
         assert_eq!(got, want, "lane {lane}");
