@@ -452,8 +452,9 @@ fn check_corners(moved: bool, seated: bool) {
     list.cmds.push(Cmd::Structures(Rc::new(ops)));
     super::run(&t.host, &[&list]);
 
-    let records = [0u32; 8 * 4];
-    let start = records.as_ptr() as u64;
+    // create_srv writes the descriptor through its integer address. Keep that storage mutable.
+    let mut records = [0u32; 8 * 4];
+    let start = records.as_mut_ptr() as u64;
     let heap = t.host.heap(HeapKind::Resource, start, 4).unwrap();
     let mut srv = [0u32; 10];
     (srv[1], srv[4]) = (11, TOP as u32);
@@ -481,6 +482,7 @@ fn check_corners(moved: bool, seated: bool) {
         }
         assert_eq!(got, want, "lane {lane}");
     }
+    std::hint::black_box(&records);
 }
 
 /// A hit's instance has the title's index, ID and contribution, also in a structure whose instances

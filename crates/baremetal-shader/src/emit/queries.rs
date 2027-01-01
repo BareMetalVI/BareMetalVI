@@ -53,6 +53,10 @@ pub const PLACE_PACKED: u64 = 1 << 48;
 pub const PLACE_SWAPPED: u64 = 1 << 49;
 /// The console's quantised positions behind their header, not three floats.
 pub const PLACE_QUANTISED: u64 = 1 << 50;
+/// After the per-instance dwords, one dword per place. Only a place with this flag reads
+/// its dword. It gives the byte offset of three float4 rows in the same side buffer.
+/// Apply that geometry transform to the decoded position, before any instance transform.
+pub const PLACE_TRANSFORM: u64 = 1 << 51;
 
 /// Where the host ray-tracing structure a query traces is bound (root SRV `SLOT_STRUCTURE + k`),
 /// and the title's view of it: the dword `dword` of the table at root parameter `slot`.
