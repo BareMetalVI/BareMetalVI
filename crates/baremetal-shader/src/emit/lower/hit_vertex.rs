@@ -5,9 +5,9 @@
 //! GPL-3.0-or-later).
 
 use super::Lower;
-use crate::emit::bitcode::{Bin, Cast, V, pred};
+use crate::emit::bitcode::{Attr, Bin, Cast, V, pred};
 use crate::emit::queries::{
-    NO_PLACE, PLACE_PACKED, PLACE_QUANTISED, PLACE_SWAPPED, PLACES_AT, SLOT_PLACES,
+    NO_PLACE, PLACE_PACKED, PLACE_QUANTISED, PLACE_SWAPPED, PLACE_TRANSFORM, PLACES_AT, SLOT_PLACES,
 };
 
 impl Lower<'_> {
@@ -154,6 +154,42 @@ impl Lower<'_> {
             let x = self.s.m.select(self.cur, zyx, p[a], x);
             turned.push((x, raw[k]));
         }
-        self.end_guarded(guarded, &turned)
+        let point = self.end_guarded(guarded, &turned);
+
+        // A geometry matrix acts on decoded positions, in object space. Do not include
+        // the instance transform. Only read a matrix for a place that has one.
+        let moved = flag(self, PLACE_TRANSFORM);
+        let guard = self.begin_guarded(Some(moved));
+        let starts = add(self, places, bytes);
+        let size = self.with(Bin::Shl, instances, 2);
+        let offsets = add(self, starts, size);
+        // One dword per 16-byte place. `from` is the place's relative byte offset.
+        let field = self.with(Bin::LShr, from, 2);
+        let address = add(self, offsets, field);
+        let matrix = self.raw_dword(side, address);
+        let p = [0, 1, 2].map(|i| self.as_float(point[i]));
+        let mut result = Vec::with_capacity(3);
+        for (i, &unchanged) in point.iter().enumerate() {
+            let row = self.with(Bin::Add, matrix, 16 * i as u32);
+            // Every row contains four aligned floats inside the same side buffer.
+            let undefined = self.s.m.undef(self.s.t.i32);
+            let mask = self.s.m.i8(15);
+            let alignment = self.s.m.i32(16);
+            let values = self.s.op(
+                self.cur,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[side, row, undefined, mask, alignment],
+            );
+            let [a, b, c, d] = [0, 1, 2, 3].map(|k| self.s.m.extract(self.cur, values, k));
+            let x = self.s.m.bin(self.cur, Bin::Mul, a, p[0]);
+            let xy = self.fmad(b, p[1], x);
+            let xyz = self.fmad(c, p[2], xy);
+            let moved = self.s.m.bin(self.cur, Bin::Add, xyz, d);
+            result.push((self.as_int(moved), unchanged));
+        }
+        self.end_guarded(guard, &result)
     }
 }

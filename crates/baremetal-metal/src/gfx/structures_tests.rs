@@ -5,6 +5,44 @@ use super::*;
 use crate::metal::Fence;
 use baremetal_backend::backend::ComputeBackend;
 
+#[test]
+fn only_placed_moved_geometries_need_rows() {
+    let mut g = geometry([53, 16], 3, 3, 0x1000, 0x2020, 8, 32);
+    let mut moved = Vec::new();
+    let plain = place(&g, 0, &mut moved).unwrap();
+    assert_eq!(plain, [0x1000 | PLACE_PACKED | PLACE_QUANTISED, 0x2000 | 8 << 48]);
+    g.transform = Some([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.]);
+    assert_eq!(place(&g, 1, &mut moved), Some(plain));
+    assert!(moved.is_empty());
+    let matrix = [1., 0., 0., 4., 0., 2., 0., 5., 3., 0., 1., -8.];
+    g.transform = Some(matrix);
+    g.swap = true;
+    assert_eq!(place(&g, 2, &mut moved), Some([plain[0] | PLACE_SWAPPED | PLACE_TRANSFORM, plain[1]]));
+    // An invalid or unsupported geometry must not leave a dangling matrix offset.
+    for other in [
+        Geometry { transform: Some([0.; 12]), ..g },
+        Geometry { transform: Some([f32::NAN; 12]), ..g },
+        Geometry { vertex_format: 10, ..g },
+        Geometry { index_format: 42, ..g },
+        Geometry { vb: QUANTISED_HEADER - 1, ..g },
+        Geometry { ib: 1 << 48, ..g },
+        Geometry { stride: 1 << 32, ..g },
+    ] {
+        assert!(place(&other, 3, &mut moved).is_none());
+    }
+    assert_eq!(moved, vec![(2, matrix)]);
+}
+
+#[test]
+fn geometry_matrix_rows_are_aligned_and_reachable() {
+    assert_eq!(matrix_tail(196, 3, 0), Ok((196, 196)));
+    assert_eq!(matrix_tail(196, 2, 1), Ok((208, 256)));
+    assert_eq!(matrix_tail(196, 5, 2), Ok((224, 320)));
+    assert_eq!(matrix_tail(usize::MAX, 1, 1), Err(Refusal::TooMany));
+    assert_eq!(matrix_tail(128, 2, usize::MAX), Err(Refusal::TooMany));
+    assert_eq!(matrix_tail(u32::MAX as usize - 48, 2, 1), Err(Refusal::TooMany));
+}
+
 /// Traces six rays along +z from z = -10 and writes for each the hit's distance, instance index,
 /// user ID, contribution, geometry and triangle.
 const TRACE: &str = r#"

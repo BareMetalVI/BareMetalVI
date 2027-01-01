@@ -41,7 +41,7 @@ use baremetal_backend::structures::{
     QUANTISED_HEADER, Refusal, StructureOp,
 };
 use baremetal_shader::emit::queries::{
-    NO_PLACE, NO_PLACES, PLACE_PACKED, PLACE_QUANTISED, PLACE_SWAPPED, PLACES_AT, Place,
+    NO_PLACE, NO_PLACES, PLACE_PACKED, PLACE_QUANTISED, PLACE_SWAPPED, PLACE_TRANSFORM, PLACES_AT, Place,
 };
 use objc2_foundation::{NSArray, NSString};
 use std::any::Any;
@@ -165,11 +165,42 @@ fn decoded(g: &Geometry) -> [usize; 2] {
     [indices, positions].map(|n| n.next_multiple_of(256))
 }
 
-/// Where a ray program finds the vertices of `g` in title memory.
-///
-/// shortcut: only the formats that the title's geometry was seen to have, without a transform of its
-/// own; the vertices of another read as 0 (`placeless` counts them), add its format if that rises.
-fn place(g: &Geometry) -> Option<Place> {
+/// The three rows supplied with one triangle geometry, before the instance transform.
+type GeometryMatrix = [f32; 12];
+
+fn empty_transform(t: &GeometryMatrix) -> bool {
+    !in_bounds(t) || linear(t) == [0.0; 9]
+}
+
+/// Byte offsets in the raw side view are 32-bit. When there are matrices, a dword per
+/// place follows the per-instance array. Only places marked PLACE_TRANSFORM read their
+/// dword. Each names three aligned rows, stored once per transformed geometry.
+fn matrix_tail(
+    after_instances: usize,
+    places: usize,
+    matrices: usize,
+) -> Result<(usize, usize), Refusal> {
+    let rows = if matrices == 0 {
+        after_instances
+    } else {
+        after_instances
+            .checked_add(places.checked_mul(4).ok_or(Refusal::TooMany)?)
+            .and_then(|p| p.checked_next_multiple_of(16))
+            .ok_or(Refusal::TooMany)?
+    };
+    let bytes = matrices.checked_mul(size_of::<GeometryMatrix>()).ok_or(Refusal::TooMany)?;
+    let end = rows.checked_add(bytes).ok_or(Refusal::TooMany)?;
+    u32::try_from(end).map_err(|_| Refusal::TooMany)?;
+    Ok((rows, end))
+}
+
+/// Where a ray program finds the vertices of `g` in title memory. Unsupported formats
+/// have no place. Save the build-time geometry matrix beside the place when needed.
+fn place(
+    g: &Geometry,
+    index: usize,
+    matrices: &mut Vec<(usize, GeometryMatrix)>,
+) -> Option<Place> {
     let indices = match g.index_format {
         53 if g.swap => PLACE_PACKED | PLACE_SWAPPED,
         53 => PLACE_PACKED,
@@ -182,8 +213,20 @@ fn place(g: &Geometry) -> Option<Place> {
         _ => return None,
     };
     let vb = g.vb.checked_sub(header)?;
-    let plain = g.transform.is_none() && (g.ib | vb | g.stride << 32) >> 48 == 0;
-    plain.then_some([g.ib | indices | positions, vb | g.stride << 48])
+    if (g.ib | vb) >> 48 != 0 || g.stride > u64::from(u16::MAX) {
+        return None;
+    }
+    let mut flags = indices | positions;
+    if let Some(t) = g.transform {
+        if empty_transform(&t) {
+            return None;
+        }
+        if t != [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.] {
+            flags |= PLACE_TRANSFORM;
+            matrices.push((index, t));
+        }
+    }
+    Some([g.ib | flags, vb | g.stride << 48])
 }
 
 /// A structure object; its memory is let go through [`Structures::dropped`], since the residency
@@ -218,6 +261,8 @@ struct Built {
     top: Option<(RawBuffer, Vec<Rc<Object>>)>,
     /// Bottom level: where its geometries are ([`place`]).
     places: Vec<Place>,
+    /// The local transforms of the marked places, by geometry number.
+    matrices: Vec<(usize, GeometryMatrix)>,
     /// The call that last built or named it.
     used: Cell<u64>,
     /// Its call's [`Prepared::lost`], and that of the full build a refit stands on.
@@ -769,6 +814,7 @@ impl Structures {
         let empty = Rc::new(Built {
             object: empty,
             top: Some((side, Vec::new())),
+            matrices: Vec::new(),
             places: Vec::new(),
             used: Cell::new(0),
             lost: Arc::default(),
@@ -1011,8 +1057,7 @@ impl Structures {
         let triangles = g.triangles() as usize;
         let transform = g.transform.as_ref();
         // One that shrinks every triangle to the same point costs the rays near it all of them.
-        let unfit = |t: &[f32; 12]| !in_bounds(t) || linear(t) == [0.0; 9];
-        if triangles == 0 || transform.is_some_and(unfit) {
+        if triangles == 0 || transform.is_some_and(empty_transform) {
             // It keeps its place, and so its index.
             self.counts.bad_transforms += u64::from(triangles != 0);
             return Ok(Part::points(&self.zeros, g.opaque, 0));
@@ -1138,6 +1183,7 @@ impl Structures {
         // whether a ray can meet it.
         let mut bottoms: Vec<(u64, Rc<Object>, u32)> = Vec::new();
         let mut places: Vec<Place> = Vec::new();
+        let mut matrices = Vec::new();
         let mut seen: FastMap<u64, Option<usize>> = FastMap::default();
         let of: Vec<(Option<usize>, bool)> = instances
             .iter()
@@ -1148,6 +1194,8 @@ impl Structures {
                     built.used.set(self.calls);
                     let start = size_of_val(&places[..]) as u32;
                     bottoms.push((built.object.id(), built.object.clone(), start));
+                    let base = places.len();
+                    matrices.extend(built.matrices.iter().map(|&(i, t)| (base + i, t)));
                     places.extend_from_slice(&built.places);
                     Some(bottoms.len() - 1)
                 });
@@ -1203,13 +1251,23 @@ impl Structures {
         let places_at =
             (records + count * size_of::<Record>()).next_multiple_of(size_of::<Place>());
         let starts_at = places_at + size_of_val(&places[..]);
-        let side = self.side(dev, starts_at + 4 * count)?;
+        if size_of_val(&places[..]) > NO_PLACES as usize {
+            return Err(Refusal::TooMany);
+        }
+        let offsets = starts_at + 4 * count;
+        let (matrix_at, end) = matrix_tail(offsets, places.len(), matrices.len())?;
+        let side = self.side(dev, end)?;
         let to = Memory::of(&side);
         to.write(
             COUNT_AT + 4,
             [places_at, starts_at - places_at].map(|n| n as u32),
         );
         to.write(NO_PLACE as usize, Place::default());
+        for (n, (index, t)) in matrices.iter().enumerate() {
+            let at = matrix_at + n * size_of::<GeometryMatrix>();
+            to.write(offsets + index * 4, at as u32);
+            to.write(at, *t);
+        }
         for (i, place) in places.iter().enumerate() {
             to.write(places_at + i * size_of::<Place>(), *place);
         }
@@ -1304,6 +1362,7 @@ impl Structures {
                 return Ok(Rc::new(Built {
                     object,
                     top: Some((side, named)),
+                    matrices: Vec::new(),
                     seats: RefCell::new(seats.map(|s| (job.flags, s))),
                     places: Vec::new(),
                     used,
@@ -1387,8 +1446,9 @@ impl Structures {
             tree.wait_for(&prepared.report, passes..prepared.decodes.len(), *refit);
         }
         let recipe = self.recipe(job, geometries, prepared, resolve);
-        let places = geometries.iter().map(|g| {
-            let place = place(g);
+        let mut matrices = Vec::new();
+        let places = geometries.iter().enumerate().map(|(i, g)| {
+            let place = place(g, i, &mut matrices);
             self.counts.placeless += u64::from(place.is_none() && g.triangles() > 0);
             place.unwrap_or_default()
         });
@@ -1396,6 +1456,7 @@ impl Structures {
             object,
             top: None,
             places: places.collect(),
+            matrices,
             used,
             base: base.take_if(|_| refit).unwrap_or_else(|| lost.clone()),
             lost,
