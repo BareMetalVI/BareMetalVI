@@ -12,6 +12,9 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Root SRV for the bound resource heap as raw bytes. Below the host's placed views
+/// and structure tables. Only image size and null queries need this alias.
+pub const VIEW_ENTRIES: u8 = 243;
 /// The root SRV slot (`t255` in [`ROOT_CBV_SPACE`], past every title root
 /// parameter) of the view-stride table: dword `i` is the byte stride of
 /// the buffer view at view-heap index `i` ([`VIEW_STRIDE_BITS`]), with
@@ -189,6 +192,8 @@ pub(crate) struct Shader {
     /// are marked, `emit` "Read marks"), and those the instruction being
     /// lowered uses.
     pub texture_index: std::collections::HashMap<V, V>,
+    /// Keep writable images separate from the SRV indices used for read marks and LOD clamps.
+    pub writable_image_index: std::collections::HashMap<V, V>,
     pub texture_reads: Vec<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
@@ -273,6 +278,7 @@ impl Shader {
             view_writes: None,
             view_index: std::collections::HashMap::new(),
             texture_index: std::collections::HashMap::new(),
+            writable_image_index: std::collections::HashMap::new(),
             texture_reads: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
@@ -691,8 +697,12 @@ impl Shader {
             self.view_index.insert(h, index);
         }
         // Texture shader views (kinds 1-9).
-        if !sampler && props.0 & 0x1000 == 0 && (1..=9).contains(&kind) {
-            self.texture_index.insert(h, index);
+        if !sampler && (1..=9).contains(&kind) {
+            if props.0 & 0x1000 == 0 {
+                self.texture_index.insert(h, index);
+            } else {
+                self.writable_image_index.insert(h, index);
+            }
         }
         h
     }
