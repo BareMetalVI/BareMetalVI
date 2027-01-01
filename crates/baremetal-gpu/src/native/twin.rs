@@ -24,7 +24,7 @@
 //!   the heap themselves move nothing.
 //!
 //! A depth array gets an array twin with as many slices (the shadow-cube caches' copies write
-//! every slice). Writable views select mip 0, while shader-resource views can read its mip chain.
+//! every slice). With view ranges preserved, each store selects one mip and reads may span several.
 
 use std::cell::Cell;
 use std::rc::Rc;

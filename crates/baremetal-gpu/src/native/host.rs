@@ -1417,7 +1417,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     crate::resource::placed_info(address, desc)
                 });
                 let (format, size) = info.as_ref().map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
-                if let Some((plane, _)) = self.twin_plane(resource, &texture, view) {
+                // Clears track the whole plane by identity. Keep higher levels unsupported
+                // here until a subresource clear can also mark that plane as written.
+                if mips.is_none_or(|(level, _)| level == 0)
+                    && let Some((plane, _)) = self.twin_plane(resource, &texture, view)
+                {
                     return Some((ClearTarget::Texture(plane.clone(), self.twin_clear_format(resource, &plane, view)), format!("depth twin of format {format}"), size));
                 }
                 if self.depths.borrow().contains_key(&resource) {
@@ -1584,7 +1588,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (Some(5), false) if self.lamp_shadows => (*d.get(4)?, *d.get(8)?),
             _ => return None,
         };
-        if mip != 0 && (unordered || !twin::preserve_view()) {
+        if mip != 0 && !twin::preserve_view() {
             return None;
         }
         // Only these view formats can show a plane (the match below), and a view in a depth
@@ -1605,6 +1609,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.register_depth(resource, depth, &desc);
         }
         let desc = self.depths.borrow().get(&resource)?.1;
+        // Do not allocate a twin for a store past the last level.
+        if unordered && mip as usize >= desc.mips {
+            return None;
+        }
         // Lighting finds shadow maps by heap index, where no table names the read, after draws
         // added to them: it reads the depth side ([`Twin::bindless`]).
         if self.lamp_shadows && !unordered && desc.format == Format::D16Unorm {
