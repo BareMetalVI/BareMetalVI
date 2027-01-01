@@ -384,6 +384,9 @@ function metrics(   i, k, w, nw, v, r, u, kd, d) { # the --compare rows, one per
     emit("row", "pump ms median", fw_stat("pump", 50))
     emit("row", "prep_remirror ms median", fw_stat("prep_remirror", 50))
   }
+  if (peak_mb["footprint"]) emit("row", "sampled peak footprint (MB)", peak_mb["footprint"])
+  if (peak_mb["metal"]) emit("row", "sampled peak Metal (MB)", peak_mb["metal"])
+  if (peak_mb["need"]) emit("row", "sampled peak needed by title (MB)", peak_mb["need"])
   if (w_tr_seen) emit("row", "warm-up translate (s)", w_tr_s)
   if (w_cp_seen) {
     emit("row", "warm-up compute (s)", w_cp_s)

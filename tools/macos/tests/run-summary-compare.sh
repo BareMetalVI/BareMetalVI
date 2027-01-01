@@ -183,6 +183,7 @@ row '^console +Series S +Series S +same$'
 row '^last frame +256 +384 +\+128$'
 row '^fps median +16\.0 +32\.0 +\+16\.0$'
 row '^fps last +8\.0 +16\.0 +\+8\.0$'
+grep -q '^sampled peak ' "$dir/out" && fail "memory peaks without samples"
 row '^first world frame +- +300 +changed$'
 row '^first binds +2 +1 +-1$'
 row '^prewarm shaders +8000 +8192 +\+192$'
@@ -219,5 +220,19 @@ printf '# commit dddd444\n# exit code 139\nbaremetal: fatal signal 11 (code 1) a
 row '^ended +time limit +fatal signal 11 \(code 1\) at 0x7ff8deadbeef +changed$'
 /bin/bash "$script" --compare "$dir/before.log" > "$dir/out" 2>&1 && fail "one log accepted"
 has 'usage:'
+
+# 5. Sampled peaks can occur on different lines and differ from the kernel peak at exit (#1264).
+cat > "$dir/memory.log" <<'LOG'
+native draws so far frame=64 metal_mb=3000 footprint_mb=5000
+memory owners: the whole metal_mb=3100 plain_mb=1100 need_mb=4200 footprint_mb=4900
+memory owners: the whole metal_mb=2900 plain_mb=1000 need_mb=3900 footprint_mb=4800
+run totals: peak_footprint_mb=5500
+LOG
+echo 'native draws so far frame=64 metal_mb=3300 footprint_mb=4600' > "$dir/draws.log"
+/bin/bash "$script" --compare "$dir/memory.log" "$dir/draws.log" > "$dir/out"
+row '^sampled peak footprint \(MB\) +5000 +4600 +-400$'
+row '^sampled peak Metal \(MB\) +3100 +3300 +\+200$'
+row '^sampled peak needed by title \(MB\) +4200 +- +changed$'
+row '^run totals: peak_footprint_mb +5500 +- +changed$'
 
 echo "run-summary compare ok"
