@@ -187,11 +187,10 @@ struct RunProgress {
         return Double(line[start.upperBound...].prefix { $0.isNumber || $0 == "." })
     }
 
-    /// Seconds of the day from the log's ISO timestamp (wraps at midnight, like run-summary.sh).
+    /// Keep the date so FPS samples advance across UTC midnight (#1270).
     static func seconds(_ line: String) -> Double? {
-        guard let match = line.firstMatch(of: /^\d{4}-\d\d-\d\dT(\d\d):(\d\d):(\d\d\.\d+)Z/),
-              let hours = Double(match.1), let minutes = Double(match.2), let seconds = Double(match.3) else { return nil }
-        return hours * 3600 + minutes * 60 + seconds
+        let timestamp = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+        return line.prefixMatch(of: timestamp)?.output.timeIntervalSinceReferenceDate
     }
 
     /// Compiled parts (since `since`, when given) and all parts of a translation.
