@@ -563,6 +563,23 @@ test_low_memory_console() {
   grep -Fx -- series-x "$RECORD" >/dev/null || fail "Series X was blocked at 24 GiB"
 }
 
+# The Mac line identifies the host even when the presets use a smaller memory size (#1272).
+test_report_ram() {
+  local mode log summary="$root/summary"
+  fixture "$default"
+  export LAUNCH_TEST_RAM_BYTES=25769803776
+  for mode in normal simulated; do
+    if [[ "$mode" == simulated ]]; then export BAREMETAL_PRETEND_MEMORY_GB=18; fi
+    run_script run-native.sh --console series-s "$input"
+    [[ "$rc" == 0 ]] || fail "fixture launch failed: $mode"
+    log=$(sed -n 's/^Log: //p' "$root/output" | head -n 1)
+    /bin/bash "$repo/tools/macos/run-summary.sh" "$repo/$log" > "$summary"
+    grep -q '^  Mac:.*, 24 GB$' "$summary" || fail "expected 24 GB of host RAM: $mode"
+  done
+  grep -q '^  set by hand:.*BAREMETAL_PRETEND_MEMORY_GB=18' "$summary" || fail "missing simulated RAM"
+  grep -q '^# below 24 GB:.*BAREMETAL_STREAM_POOL_MB=2000' "$repo/$log" || fail "missing low-memory preset"
+}
+
 test_hud_preference() {
   local settings="$HOME/Library/Application Support/BareMetalVI"
   mkdir -p "$settings"
@@ -953,7 +970,7 @@ if [[ $# == 0 ]]; then
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
     launch_rustup_in_cargo_home launch_without_cargo game_mode_bundle launcher_icon_settings app_name restart_with_app_name launch_preferences low_memory_console window_mode_preference hud_preference start_button_preference \
     lift_when_missing lift_only lift_failure lifted_option lift_settings lift_shared_between_checkouts lift_migration \
-    lift_migration_interrupted lift_other_size lift_settings_key hardware_rays low_memory_settings series_x_interface_plane
+    lift_migration_interrupted lift_other_size lift_settings_key hardware_rays low_memory_settings report_ram series_x_interface_plane
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")

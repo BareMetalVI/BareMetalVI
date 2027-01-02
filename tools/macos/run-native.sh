@@ -124,6 +124,7 @@ cd "$script_dir/../.." || exit 2
 
 ram_bytes=$(sysctl -n hw.memsize 2>/dev/null) || ram_bytes=0
 [[ "$ram_bytes" =~ ^[0-9]+$ ]] || ram_bytes=0
+host_ram_gb=$((ram_bytes / 1073741824))
 # The program pretends the same (docs/switches.md).
 [[ ! "${BAREMETAL_PRETEND_MEMORY_GB:-}" =~ ^[1-9][0-9]{0,2}$ ]] || ram_bytes=$((BAREMETAL_PRETEND_MEMORY_GB * 1073741824))
 ram_gb=$((ram_bytes / 1073741824))
@@ -373,7 +374,7 @@ if [[ $# -eq 1 ]]; then
   remember_game_path "$target" || echo "Could not remember the game path." >&2
 fi
 {
-  echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
+  echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${host_ram_gb} GB, console=${console}"
   [[ -z "$forced_console" ]] || echo "# $forced_console"
   [[ -z "$RUN_NATIVE_BY_HAND" ]] || echo "# set by hand:$RUN_NATIVE_BY_HAND"
   for line in ${presets[@]+"${presets[@]}"}; do echo "# $line"; done
