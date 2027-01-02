@@ -9,6 +9,8 @@
 
 use super::*;
 use baremetal_backend::structures::{ALLOW_COMPACTION, MINIMIZE_MEMORY};
+use baremetal_core::fast_hash::FxHashMap;
+use baremetal_core::pretend::working_set;
 use std::collections::BTreeMap;
 
 /// Calls for which a structure stays after it was built or named, whatever is held: some tens of
@@ -32,6 +34,19 @@ struct Mark {
     room: u64,
 }
 
+/// A level that a look found given up, and that nothing has named or built over since.
+#[derive(Clone, Copy)]
+struct Found {
+    /// What goes with it ([`Structures::goes_with`]).
+    bytes: u64,
+    /// An earlier round had found it so already.
+    again: bool,
+}
+
+/// A bottom level that a top level names though it was found given up: its number among those of
+/// the top level, [`Found::again`] and its bytes.
+pub(super) type Asked = (usize, bool, u64);
+
 /// Those of the bottom levels, by title address.
 #[derive(Default)]
 pub(super) struct Marks {
@@ -44,6 +59,16 @@ pub(super) struct Marks {
     round: Vec<u64>,
     /// Whether what is laid over a level tells that it was given up.
     pub(super) by_room: bool,
+    /// [`sooner`] on this Mac.
+    pub(super) sooner: bool,
+    /// The levels found given up that are still held, and the bytes of all of them.
+    found: FxHashMap<u64, Found>,
+    pub(super) stale: u64,
+    /// The bytes of those that a top level named again (`Counts::asked_again`), all together.
+    pub(super) asked: u64,
+    /// The levels that stand at several addresses, and how many of these the round under way found
+    /// given up.
+    shared: FastMap<*const Built, usize>,
 }
 
 /// The bytes the title gives the level that `job` builds until it is compacted: what its builder
@@ -60,6 +85,23 @@ pub(super) fn room(job: &Job) -> Option<u64> {
     (kind == ALLOW_COMPACTION).then(|| bytes.next_multiple_of(1024))
 }
 
+/// Whether a Mac with this much memory lets go of levels found given up from where one of 16 GB does.
+/// From 32 GB on, and where the memory cannot be read (0), they stay up to the Mac's own limit as
+/// before: only Macs with 24 GB have been driven with less.
+pub(super) fn sooner(memory: u64) -> bool {
+    (1..32 << 30).contains(&memory)
+}
+
+/// Bytes of structures past which one goes that was found given up, where `most` may be held: three
+/// quarters of that. With `sooner` no more than on a Mac of 16 GB, for one that an earlier round had
+/// found so already and that nothing has named since. The first look alone is not always right: in
+/// the log in #1191 three instances named a level after it had gone.
+fn stale_most(most: u64, sooner: bool) -> u64 {
+    let small = again::Again::most_of(held_most(working_set(16 << 30)));
+    let most = if sooner { most.min(small) } else { most };
+    most / 4 * 3
+}
+
 fn first_words(at: u64, resolve: &mut Resolve<'_>) -> Option<[u32; 4]> {
     let (_buffer, ptr) = resolve(at, 16)?;
     // SAFETY: 16 mapped bytes; the title or the GPU may be writing them, and any value will do.
@@ -72,12 +114,31 @@ impl Marks {
         Marks {
             // Tests lay levels closer together than the title does, and set this themselves.
             by_room: !cfg!(test) && matches!(skip.trim(), "2" | "verify"),
+            sooner: sooner(crate::metal::physical_memory()),
             ..Marks::default()
         }
     }
 
+    /// The level at `at` is found given up from here on, or no more; what was known of it.
+    fn find(&mut self, at: u64, now: Option<Found>) -> Option<Found> {
+        let before = match now {
+            Some(found) => self.found.insert(at, found),
+            None => self.found.remove(&at),
+        };
+        let bytes = |found: Option<Found>| found.map_or(0, |found| found.bytes);
+        self.stale = self.stale - bytes(before) + bytes(now);
+        before
+    }
+
+    /// A top level names the level at `at`, its bottom level `k` of `bytes`: whether it was found
+    /// given up.
+    pub(super) fn named(&mut self, at: u64, k: usize, bytes: u64) -> Option<Asked> {
+        self.find(at, None).map(|found| (k, found.again, bytes))
+    }
+
     /// A level stands at `at` since `call`, or none any more.
     pub(super) fn put(&mut self, at: u64, call: Option<u64>) -> Option<Left> {
+        self.find(at, None);
         let mark = call.map(|call| Mark {
             call,
             words: None,
@@ -95,6 +156,8 @@ impl Marks {
     }
 
     pub(super) fn copied(&mut self, at: u64) {
+        // The title still had it.
+        self.find(at, None);
         if let Some(mark) = self.of.get_mut(&at) {
             mark.copied = true;
         }
@@ -118,8 +181,8 @@ impl Marks {
 }
 
 impl Structures {
-    /// Whether the title has given up a few of the levels, which then go once three quarters of
-    /// what may be held is.
+    /// Whether the title has given up a few of the levels, which then go once more than
+    /// [`stale_most`] is held.
     pub(super) fn look(&mut self, resolve: &mut Resolve<'_>) {
         let _cpu = Timer::new(Metric::RtAgainCpu);
         for (at, call) in std::mem::take(&mut self.marks.settled) {
@@ -129,6 +192,7 @@ impl Structures {
         }
         if self.marks.round.is_empty() {
             self.marks.round.extend(self.marks.of.keys());
+            self.marks.shared.clear();
         }
         for _ in 0..LOOKS {
             let Some(at) = self.marks.round.pop() else {
@@ -140,6 +204,7 @@ impl Structures {
             let rests = self.map.get(&at).map(|b| self.calls - b.used.get());
             let in_use = rests.is_some_and(|calls| calls < IN_USE) && !copied;
             let rests = rests.is_none_or(|calls| calls >= KEEP) || copied;
+            let before = self.marks.find(at, None);
             if !in_use && !rests || !self.marks.given_up(at, resolve) {
                 continue;
             }
@@ -153,10 +218,48 @@ impl Structures {
                     .of
                     .entry(at)
                     .and_modify(|mark| mark.words = words);
-            } else if self.held() > self.most / 4 * 3 || !self.map.contains_key(&at) {
+            } else if self.held() > stale_most(self.most, self.marks.sooner && before.is_some())
+                || !self.map.contains_key(&at)
+            {
                 self.give_up(at);
+            } else {
+                let found = Found {
+                    bytes: self.goes_with(at),
+                    again: before.is_some(),
+                };
+                self.marks.find(at, Some(found));
             }
         }
+    }
+
+    /// Counts the levels `asked` for by a top level, whose instances name the bottom levels `of`,
+    /// each where a ray can meet it or not.
+    pub(super) fn asked_for(&mut self, asked: &[Asked], of: &[(Option<usize>, bool)]) {
+        for &(k, again, bytes) in asked {
+            let met = of.contains(&(Some(k), true));
+            self.counts.asked_again += 1;
+            self.counts.asked_late += u64::from(again);
+            self.counts.asked_met += u64::from(again && met);
+            self.marks.asked += bytes;
+        }
+    }
+
+    /// The bytes that would go with the level at `at`, which the title has given up: 0 while
+    /// another address has the same level and this round has not found that one given up too.
+    fn goes_with(&mut self, at: u64) -> u64 {
+        let own = |b: &&Rc<Built>| !Rc::ptr_eq(&b.object, &self.stand_in);
+        let Some(built) = self.map.get(&at).filter(own) else {
+            return 0;
+        };
+        let addresses = Rc::strong_count(built);
+        if addresses > 1 {
+            let found = self.marks.shared.entry(Rc::as_ptr(built)).or_default();
+            *found += 1;
+            if *found < addresses {
+                return 0;
+            }
+        }
+        built.object.bytes
     }
 
     /// The title has laid a level of `room` bytes at `at`: those that had the memory go for good, as
@@ -214,6 +317,32 @@ impl Structures {
 mod tests {
     use super::super::tests::{bottom, geometry};
     use super::*;
+
+    /// By the GB of Macs and the MiB that Metal recommends to hold there, with
+    /// `BAREMETAL_METAL_RT_LET_GO=1` and without it: the MiB that three quarters of a Mac's own
+    /// limit are, and those past which one goes that two rounds have found given up.
+    #[test]
+    fn below_32_gb_no_mac_keeps_more_of_what_was_given_up_than_one_of_16_gb() {
+        let of = |gb: u64, most| [false, sooner(gb << 30)].map(|s| stale_most(most, s) >> 20);
+        let half = again::Again::most_of;
+        let macs = [(16, 12_124), (24, 18_186), (36, 28_753), (48, 38_338)];
+        let macs = macs.map(|(gb, mib)| (gb, held_most(mib << 20)));
+        assert_eq!(
+            macs.map(|(gb, most)| of(gb, half(most))),
+            [[505, 505], [757, 505], [1198, 1198], [1536, 1536]]
+        );
+        assert_eq!(
+            macs.map(|(gb, most)| of(gb, most)),
+            [[1010, 505], [1515, 505], [2396, 2396], [3072, 3072]]
+        );
+        // One that may hold less keeps what it did.
+        assert_eq!(of(8, half(held_most(working_set(8 << 30)))), [252, 252]);
+        // A Mac whose memory cannot be read does as before.
+        assert_eq!(
+            [0, (32 << 30) - 1, 32 << 30].map(sooner),
+            [false, true, false]
+        );
+    }
 
     /// As far apart as the title puts levels that it builds one after the other.
     #[test]

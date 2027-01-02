@@ -152,6 +152,8 @@ fn what_the_title_has_given_up_goes_ahead_of_what_it_still_has() {
         (20..39).for_each(|k| _ = header(k, 2));
         on_with(4);
         assert_eq!(left().len(), 40, "there is room");
+        let stale: u64 = (20..39).map(|k| s().map[&home(&b, k)].object.bytes).sum();
+        assert_eq!(s().marks.stale, stale, "and the log tells what they hold");
         for _ in 0..4 {
             // They go while more than three quarters of this is held, and nothing else does.
             let held = s().held();
@@ -171,6 +173,7 @@ fn what_the_title_has_given_up_goes_ahead_of_what_it_still_has() {
             (c.given_up, c.evicted, c.unbuilt, c.words_changed),
             (19, 0, 0, 0)
         );
+        assert_eq!(s().marks.stale, 0);
         // Other words on a level in use are no proof that they are not its own.
         header(39, 3);
         on_with(4);
@@ -180,6 +183,212 @@ fn what_the_title_has_given_up_goes_ahead_of_what_it_still_has() {
         let c = b.counts();
         assert_eq!((c.misread, c.out_gone, c.unbuilt), (1, 1, 1));
     }
+}
+
+/// While there is room, the log tells what is held of levels given up: each structure once, though
+/// a copy stands beside it, and none that a copy in use still needs.
+#[test]
+fn what_is_held_of_levels_given_up_is_told() {
+    for on in [false, true] {
+        let Some(b) = (if on {
+            bench(false)
+        } else {
+            Bench::with(8 << 20)
+        }) else {
+            return;
+        };
+        let header = |k: u64, word: u32| _ = b.put((4 << 20) + 4096 * k as usize, &[word, 7, 7, 7]);
+        let build = |k: u64| {
+            let vb = b.put(256 * k as usize, &triangle(k as f32));
+            bottom(home(&b, k), 0, vec![geometry([0, 6], 0, 3, 0, vb, 16, 0)])
+        };
+        let copy = |to: u64, from: u64| StructureOp::Copy {
+            dest: home(&b, to),
+            source: home(&b, from),
+        };
+        let builds: Vec<_> = (0..60)
+            .map(build)
+            .chain([copy(60, 0), copy(61, 1)])
+            .collect();
+        b.submit(&builds);
+        (0..62).for_each(|k| header(k, 1));
+        let s = || b.metal.structures().unwrap().borrow();
+        let may_hold = |most: u64| b.metal.structures().unwrap().borrow_mut().most = most;
+        may_hold(u64::MAX);
+        // Two of these calls look at all 62 levels.
+        let on_with = |calls: u64| {
+            let name = |k| instance([4.0 * k as f32, 0.0, 0.0], 100, 0xFF, 0, home(&b, k));
+            let named = top(TOP, vec![name(59), name(60)]);
+            (0..calls).for_each(|_| b.submit(std::slice::from_ref(&named)));
+        };
+        on_with(KEEP + 4);
+        let one = s().map[&home(&b, 0)].object.bytes;
+        assert_eq!(s().marks.stale, 0, "all still stand");
+        header(0, 2);
+        on_with(4);
+        assert_eq!(s().marks.stale, 0, "its copy is in use");
+        header(1, 2);
+        on_with(4);
+        assert_eq!(s().marks.stale, 0, "its copy may be asked for");
+        header(61, 2);
+        (2..50).for_each(|k| header(k, 2));
+        let held = s().held.get();
+        on_with(4);
+        assert_eq!((s().marks.stale, s().held.get()), (49 * one, held));
+        // The title builds there again: what stood there is of use, or gone.
+        b.submit(&[build(2)]);
+        assert_eq!(s().marks.stale, 48 * one);
+        // The call looks at a few and lets go of those. Without the switch it then lets go of all
+        // that it does not name, though the title may ask for them.
+        may_hold(1);
+        on_with(1);
+        assert!(on || s().map.len() <= 4, "{} left", s().map.len());
+        on_with(4);
+        assert_eq!(s().marks.stale, 0, "switch on: {on}");
+        let left = (2..50)
+            .filter(|k| s().map.contains_key(&home(&b, *k)))
+            .count();
+        assert_eq!(left, usize::from(on), "the one built again is young");
+    }
+}
+
+/// What the title has given up goes on a Mac of 24 GB from where it does on one of 16 GB, and on one
+/// of 48 GB only from its own limit on, as before. What the title still has stays.
+#[test]
+fn a_mac_of_24_gb_keeps_no_more_of_what_was_given_up_than_one_of_16_gb() {
+    for (gb, recommended, stays, goes) in [(24, 18_186, 500, 510), (48, 38_338, 1530, 1540)] {
+        let Some(b) = bench(false) else { return };
+        let builds = [0, 1, 2].map(|k| {
+            let vb = b.put(256 * k as usize, &triangle(k as f32));
+            bottom(home(&b, k), 0, vec![geometry([0, 6], 0, 3, 0, vb, 16, 0)])
+        });
+        b.submit(&builds);
+        let header = |k: usize, word: u32| _ = b.put((4 << 20) + 4096 * k, &[word, 7, 7, 7]);
+        (0..3).for_each(|k| header(k, 1));
+        let named = top(TOP, vec![instance([0.0; 3], 100, 0xFF, 0, home(&b, 2))]);
+        let on_with = |calls| (0..calls).for_each(|_| b.submit(std::slice::from_ref(&named)));
+        let s = || b.metal.structures().unwrap().borrow_mut();
+        let own = s().held.get();
+        s().most = held_most(recommended << 20) / 2;
+        s().marks.sooner = marks::sooner(gb << 30);
+        on_with(KEEP);
+        header(0, 2);
+        let left_with = |mb: u64| {
+            // As if others took as much.
+            s().held.set(own + (mb << 20));
+            on_with(4);
+            [0, 1, 2].map(|k| s().map.contains_key(&home(&b, k)))
+        };
+        assert_eq!(left_with(stays), [true; 3], "{gb} GB: there is room");
+        assert_ne!(s().marks.stale, 0, "and the log tells what it holds");
+        assert_eq!(left_with(goes), [false, true, true], "{gb} GB");
+        assert_eq!(left_with(goes + 400), [false, true, true], "{gb} GB");
+    }
+}
+
+/// Up to a Mac's own limit a level goes only when a second round finds it given up, and nothing has
+/// named it in between; past that limit it goes when the first does.
+#[test]
+fn a_level_named_between_two_looks_stays() {
+    let Some(b) = bench(false) else { return };
+    let header = |k: u64, word: u32| _ = b.put((4 << 20) + 4096 * k as usize, &[word, 7, 7, 7]);
+    let builds = (0..5).map(|k: u64| {
+        let vb = b.put(256 * k as usize, &triangle(k as f32));
+        bottom(home(&b, k), 0, vec![geometry([0, 6], 0, 3, 0, vb, 16, 0)])
+    });
+    // One that was copied may go however lately it was named.
+    let copy = StructureOp::Copy {
+        dest: home(&b, 5),
+        source: home(&b, 1),
+    };
+    b.submit(&builds.chain([copy]).collect::<Vec<_>>());
+    (0..6).for_each(|k| header(k, 1));
+    // Each call looks at all six levels: a round of its own.
+    let call_with = |levels: &[u64]| {
+        let of = |&k: &u64| instance([4.0 * k as f32, 0.0, 0.0], 100, 0xFF, 0, home(&b, k));
+        b.submit(&[top(TOP, levels.iter().map(of).collect())]);
+    };
+    let s = || b.metal.structures().unwrap().borrow_mut();
+    let own = s().held.get();
+    // As if others took as much, on a Mac of 24 GB.
+    let hold = |mb: u64| s().held.set(own + (mb << 20));
+    s().most = held_most(18_186 << 20) / 2;
+    s().marks.sooner = true;
+    hold(510);
+    let left = || {
+        let s = s();
+        let stands = |k: &u64| s.map.contains_key(&home(&b, *k));
+        (0..6).filter(stands).collect::<Vec<_>>()
+    };
+    (0..KEEP).for_each(|_| call_with(&[4]));
+    [0, 1, 2].iter().for_each(|&k| header(k, 2));
+    call_with(&[4]);
+    assert_eq!(left(), [0, 1, 2, 3, 4, 5], "found once");
+    call_with(&[1, 2, 4]);
+    assert_eq!(left(), [1, 2, 3, 4, 5], "found twice, and not named");
+    let hits = met(&b, [1, 2]);
+    assert!(hits.iter().all(|h| *h != MISS), "{hits:?}");
+    call_with(&[4]);
+    assert_eq!(left(), [2, 3, 4, 5], "twice since it was named");
+    call_with(&[4]);
+    assert_eq!(left(), [2, 3, 4, 5], "in use, whatever its words are");
+    hold(800);
+    header(3, 2);
+    call_with(&[4]);
+    assert_eq!(left(), [2, 4, 5], "past its own limit");
+    let c = b.counts();
+    assert_eq!((c.misread, c.out_gone, c.unbuilt), (0, 0, 0));
+}
+
+/// What would have been missing had it gone when it was found given up: levels that a top level
+/// names all the same.
+#[test]
+fn levels_found_given_up_and_named_again_are_told() {
+    let Some(b) = bench(false) else { return };
+    let header = |k: u64, word: u32| _ = b.put((4 << 20) + 4096 * k as usize, &[word, 7, 7, 7]);
+    let build = |k: u64| {
+        let vb = b.put(256 * k as usize, &triangle(k as f32));
+        bottom(home(&b, k), 0, vec![geometry([0, 6], 0, 3, 0, vb, 16, 0)])
+    };
+    let copy = StructureOp::Copy {
+        dest: home(&b, 6),
+        source: home(&b, 0),
+    };
+    b.submit(&(0..6).map(build).chain([copy]).collect::<Vec<_>>());
+    (0..7).for_each(|k| header(k, 1));
+    let name = |levels: &[(u64, u32)]| {
+        let of = |&(k, mask): &(u64, u32)| instance([0.0; 3], 100, mask, 0, home(&b, k));
+        top(TOP, levels.iter().map(of).collect())
+    };
+    // Each call looks at all seven levels: a round of its own.
+    let on_with = |calls: u64| (0..calls).for_each(|_| b.submit(&[name(&[(5, 0xFF), (6, 0xFF)])]));
+    let s = || b.metal.structures().unwrap().borrow();
+    let one = s().map[&home(&b, 0)].object.bytes;
+    let told = || {
+        let (c, marks) = (b.counts(), &s().marks);
+        let asked = (c.asked_again, c.asked_late, c.asked_met);
+        (asked, marks.asked / one, marks.stale / one)
+    };
+    on_with(KEEP);
+    (0..5).for_each(|k| header(k, 2));
+    on_with(1);
+    assert_eq!(
+        told(),
+        ((0, 0, 0), 0, 4),
+        "found once; a copy of 0 is in use"
+    );
+    b.submit(&[name(&[(1, 0xFF)])]);
+    assert_eq!(told(), ((1, 0, 0), 1, 3), "named after the first round");
+    on_with(1);
+    b.submit(&[name(&[(2, 0)]), name(&[(2, 0xFF)])]);
+    assert_eq!(told(), ((2, 1, 0), 2, 2), "once, and no ray meets it there");
+    // Its copy was named all the time, itself not until now.
+    b.submit(&[name(&[(0, 0), (0, 0xFF)])]);
+    assert_eq!(told(), ((3, 2, 1), 3, 2), "a ray meets one of the two");
+    b.submit(&[build(3), name(&[(3, 0xFF)])]);
+    assert_eq!(told(), ((3, 2, 1), 3, 1), "another level by now");
+    let c = b.counts();
+    assert_eq!((c.given_up, c.misread, c.out_gone), (0, 0, 0), "none went");
 }
 
 /// The title compacts a level by copying it, and gives up the memory it was built in.
