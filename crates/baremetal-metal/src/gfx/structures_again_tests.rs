@@ -252,42 +252,38 @@ fn what_is_held_of_levels_given_up_is_told() {
     }
 }
 
-/// What nothing asks for goes on a Mac of 48 GB from where it does on one of 16 GB, and what the
-/// title still has stays.
+/// What the title has given up goes on a Mac of 24 GB from where it does on one of 16 GB, and on one
+/// of 48 GB only from its own limit on, as before. What the title still has stays.
 #[test]
-fn a_mac_with_more_memory_keeps_no_more_of_what_was_given_up() {
-    let Some(b) = bench(false) else { return };
-    let builds = [0, 1, 2].map(|k| {
-        let vb = b.put(256 * k as usize, &triangle(k as f32));
-        bottom(home(&b, k), 0, vec![geometry([0, 6], 0, 3, 0, vb, 16, 0)])
-    });
-    b.submit(&builds);
-    let header = |k: usize, word: u32| _ = b.put((4 << 20) + 4096 * k, &[word, 7, 7, 7]);
-    (0..3).for_each(|k| header(k, 1));
-    let named = top(TOP, vec![instance([0.0; 3], 100, 0xFF, 0, home(&b, 2))]);
-    let on_with = |calls| (0..calls).for_each(|_| b.submit(std::slice::from_ref(&named)));
-    let own = {
-        let mut s = b.metal.structures().unwrap().borrow_mut();
-        s.most = held_most(38_338 << 20) / 2;
-        s.held.get()
-    };
-    on_with(KEEP);
-    header(0, 2);
-    let left_with = |mb: u64| {
-        // As if others took as much.
-        b.metal
-            .structures()
-            .unwrap()
-            .borrow()
-            .held
-            .set(own + (mb << 20));
-        on_with(4);
-        let s = b.metal.structures().unwrap().borrow();
-        [0, 1, 2].map(|k| s.map.contains_key(&home(&b, k)))
-    };
-    assert_eq!(left_with(500), [true; 3], "there is room");
-    assert_eq!(left_with(510), [false, true, true]);
-    assert_eq!(left_with(1500), [false, true, true]);
+fn a_mac_of_24_gb_keeps_no_more_of_what_was_given_up_than_one_of_16_gb() {
+    for (gb, recommended, stays, goes) in [(24, 18_186, 500, 510), (48, 38_338, 1530, 1540)] {
+        let Some(b) = bench(false) else { return };
+        let builds = [0, 1, 2].map(|k| {
+            let vb = b.put(256 * k as usize, &triangle(k as f32));
+            bottom(home(&b, k), 0, vec![geometry([0, 6], 0, 3, 0, vb, 16, 0)])
+        });
+        b.submit(&builds);
+        let header = |k: usize, word: u32| _ = b.put((4 << 20) + 4096 * k, &[word, 7, 7, 7]);
+        (0..3).for_each(|k| header(k, 1));
+        let named = top(TOP, vec![instance([0.0; 3], 100, 0xFF, 0, home(&b, 2))]);
+        let on_with = |calls| (0..calls).for_each(|_| b.submit(std::slice::from_ref(&named)));
+        let s = || b.metal.structures().unwrap().borrow_mut();
+        let own = s().held.get();
+        s().most = held_most(recommended << 20) / 2;
+        s().marks.sooner = marks::sooner(gb << 30);
+        on_with(KEEP);
+        header(0, 2);
+        let left_with = |mb: u64| {
+            // As if others took as much.
+            s().held.set(own + (mb << 20));
+            on_with(4);
+            [0, 1, 2].map(|k| s().map.contains_key(&home(&b, k)))
+        };
+        assert_eq!(left_with(stays), [true; 3], "{gb} GB: there is room");
+        assert_ne!(s().marks.stale, 0, "and the log tells what it holds");
+        assert_eq!(left_with(goes), [false, true, true], "{gb} GB");
+        assert_eq!(left_with(goes + 400), [false, true, true], "{gb} GB");
+    }
 }
 
 /// Up to a Mac's own limit a level goes only when a second round finds it given up, and nothing has
@@ -314,9 +310,10 @@ fn a_level_named_between_two_looks_stays() {
     };
     let s = || b.metal.structures().unwrap().borrow_mut();
     let own = s().held.get();
-    // As if others took as much, on a Mac of 48 GB.
+    // As if others took as much, on a Mac of 24 GB.
     let hold = |mb: u64| s().held.set(own + (mb << 20));
-    s().most = held_most(38_338 << 20) / 2;
+    s().most = held_most(18_186 << 20) / 2;
+    s().marks.sooner = true;
     hold(510);
     let left = || {
         let s = s();
@@ -335,7 +332,7 @@ fn a_level_named_between_two_looks_stays() {
     assert_eq!(left(), [2, 3, 4, 5], "twice since it was named");
     call_with(&[4]);
     assert_eq!(left(), [2, 3, 4, 5], "in use, whatever its words are");
-    hold(1600);
+    hold(800);
     header(3, 2);
     call_with(&[4]);
     assert_eq!(left(), [2, 4, 5], "past its own limit");
