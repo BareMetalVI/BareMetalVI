@@ -128,7 +128,7 @@ struct RunProgress {
             detail = "A dark window is normal here."
         } else if line.contains("shaders prewarmed"), stage < .world, let pending = Self.number("pending", in: line) {
             detail = pending > 0 ? "\(Int(pending)) graphics parts still to prepare. A dark window is normal here." : "A dark window is normal here."
-        } else if line.contains("present interpolation: mode=Scene") {
+        } else if line.contains("present interpolation: mode=Scene ") || line.contains("present interpolation: mode=On ") {
             generates = true
             shownFPS = Self.number("presented_fps", in: line)
         } else if line.contains("native draws so far") {

@@ -306,6 +306,25 @@ final class ProgressTests: XCTestCase {
         XCTAssertEqual(progress.shownFPS, 46.4)
     }
 
+    func testOnShowsGeneratedFramesButCheckDoesNot() {
+        func progress(_ interpolation: String) -> RunProgress {
+            var run = RunProgress()
+            run.logLine("2026-12-26T10:05:00.0Z  INFO native draws so far frame=64 recorded=640")
+            run.logLine(interpolation)
+            run.logLine("2026-12-26T10:05:08.0Z  INFO native draws so far frame=128 recorded=1280")
+            return run
+        }
+
+        let on = progress("present interpolation: mode=On real=64 real_fps=8.0 shown=56 presented=120 presented_fps=15.0")
+        XCTAssertTrue(on.generates)
+        XCTAssertEqual(on.realFPS, 8)
+        XCTAssertEqual(on.shownFPS, 15)
+
+        let check = progress("present interpolation: mode=Check real=64 real_fps=8.0 shown=0 presented=64 presented_fps=8.0")
+        XCTAssertFalse(check.generates)
+        XCTAssertEqual(check.shownFPS, 8)
+    }
+
     func testANewSizeTellsHowMuchItCompiles() {
         var progress = RunProgress()
         progress.scriptLine("Starting from the lift with other settings in /tmp/lift/x")
