@@ -281,6 +281,20 @@ final class ChoicesTests: XCTestCase {
 }
 
 final class ProgressTests: XCTestCase {
+    func testFPSSamplesAcrossMidnight() {
+        var progress = RunProgress()
+        func draw(_ timestamp: String, _ frame: Int) {
+            progress.logLine("\(timestamp)  INFO native draws so far frame=\(frame) recorded=\(frame * 10)")
+        }
+        draw("2026-12-31T23:59:54.000000Z", 64)
+        draw("2026-12-31T23:59:58.000000Z", 128)
+        draw("2027-01-01T00:00:00.000000Z", 192)
+        draw("2027-01-01T00:00:02.000000Z", 256)
+        draw("2027-01-01T00:00:02.500000Z", 320)
+        XCTAssertEqual(progress.samples.map(\.seconds), [4, 6, 8, 8.5])
+        XCTAssertEqual(progress.samples.map(\.fps), [16, 32, 32, 128])
+    }
+
     func testStagesAndTheTwoFrameRates() {
         var progress = RunProgress()
         progress.scriptLine("Lifting the title for the arm64 host into /tmp/lift/a b")
