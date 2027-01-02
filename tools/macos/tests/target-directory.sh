@@ -845,7 +845,7 @@ test_hardware_rays() {
 
   # From 24 GB to one byte below 32 it gives back what nothing uses, with whole pools. Neither other sizes nor a plain start.
   small='BAREMETAL_LOST_WRAPS=1 BAREMETAL_TARGETS_LET_GO=60 BAREMETAL_MALLOC_FLUSH_S=2 BAREMETAL_TRACE_FRAME_TIME=3
-    BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1 BAREMETAL_FRESH_PAGES=1 BAREMETAL_MIRROR_INDEX_TRIM=1'
+    BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1'
   for bytes in 25769803776 34359738367; do
     LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh --hardware-rays "$input"
     [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed"
@@ -855,16 +855,15 @@ test_hardware_rays() {
     ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS|SLOT_PIECES|STREAM_SQUEEZE_FLOOR_MB)=' "$RECORD" || fail "$bytes bytes got the small pools"
   done
   LAUNCH_TEST_RAM_BYTES=25769803776 BAREMETAL_TARGETS_LET_GO=0 BAREMETAL_FOLLOW_TRIM=0 BAREMETAL_METAL_RT_ROOMS_GO=0 \
-    BAREMETAL_FRESH_PAGES=0 BAREMETAL_MIRROR_INDEX_TRIM=verify run_script run-native.sh --hardware-rays "$input"
-  for setting in BAREMETAL_TARGETS_LET_GO=0 BAREMETAL_FOLLOW_TRIM=0 BAREMETAL_METAL_RT_ROOMS_GO=0 BAREMETAL_FRESH_PAGES=0 \
-    BAREMETAL_MIRROR_INDEX_TRIM=verify; do
+    run_script run-native.sh --hardware-rays "$input"
+  for setting in BAREMETAL_TARGETS_LET_GO=0 BAREMETAL_FOLLOW_TRIM=0 BAREMETAL_METAL_RT_ROOMS_GO=0; do
     grep -Fxq "$setting" "$RECORD" || fail "$setting set by hand was lost with 24 GB"
   done
   for bytes in 34359738368 51539607552; do
     for arguments in '' --hardware-rays; do
       LAUNCH_TEST_RAM_BYTES=$bytes run_script run-native.sh $arguments "$input"
       [[ "$rc" == 0 ]] || fail "launch with $bytes bytes failed: $arguments"
-      for setting in $small BAREMETAL_SLOT_PIECES BAREMETAL_STREAM_SQUEEZE_FLOOR_MB; do
+      for setting in $small BAREMETAL_SLOT_PIECES BAREMETAL_STREAM_SQUEEZE_FLOOR_MB BAREMETAL_FRESH_PAGES; do
         ! grep -q "^${setting%%=*}=" "$RECORD" || fail "$bytes bytes got ${setting%%=*}: $arguments"
       done
     done
@@ -940,7 +939,7 @@ test_low_memory_settings() {
       grep -Fxq -- "$setting" "$RECORD" || fail "the title did not get $setting: $arguments"
     done
     for setting in BAREMETAL_METAL_RT=1 BAREMETAL_SLOT_RUNS=1 BAREMETAL_SLOT_PIECES=1 BAREMETAL_SLOT_COPIES=1 BAREMETAL_STREAM_SQUEEZE_FLOOR_MB=256 BAREMETAL_STREAM_SQUEEZE_STEP_MB=64 BAREMETAL_COVER_HOLD=1 \
-      BAREMETAL_FRESH_PAGES=1 BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1 BAREMETAL_MIRROR_INDEX_TRIM=1; do
+      BAREMETAL_FRESH_PAGES=1 BAREMETAL_FOLLOW_TRIM=1 BAREMETAL_METAL_RT_ROOMS_GO=1; do
       [[ $(grep -c "^$setting\$" "$RECORD") == $([[ -z "$arguments" ]] && echo 0 || echo 1) ]] || fail "wrong $setting: $arguments"
     done
     # The interface's plane reaches the title only: a lift made for it would be a second one.
@@ -950,7 +949,7 @@ test_low_memory_settings() {
   grep -Fxq BAREMETAL_SLOT_PIECES=0 "$RECORD" || fail "SLOT_PIECES set by hand was lost"
   LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --console series-x "$input"
   [[ "$rc" == 0 ]] || fail "start with 24 GB failed"
-  ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS|LOST_WRAPS|TARGETS_LET_GO|TRACE_MEMORY|FRESH_PAGES|FOLLOW_TRIM|METAL_RT_ROOMS_GO|MIRROR_INDEX_TRIM)=' "$RECORD" || fail "24 GB and Series X got the settings of a small Mac"
+  ! grep -Eq '^BAREMETAL_(STREAM_POOL_MB|STREAM_POOL_GO_ON|POOL_CHUNKS|LOST_WRAPS|TARGETS_LET_GO|TRACE_MEMORY|FOLLOW_TRIM|METAL_RT_ROOMS_GO)=' "$RECORD" || fail "24 GB and Series X got the settings of a small Mac"
 }
 
 # Optional names allow the central regression to be checked against old scripts.
